@@ -450,18 +450,6 @@
     .recur-toggle.active { background: var(--control-bg-hover); color: var(--due-lightblue); }
     .recur-toggle svg { width: 15px; height: 15px; }
 
-    .recur-panel {
-      display: flex;
-      align-items: center;
-      flex-wrap: wrap;
-      gap: 6px;
-      font-size: 12.5px;
-      color: var(--text-muted);
-    }
-
-    .recur-panel select,
-    .recur-panel input { padding: 3px 6px; font-size: 12.5px; }
-
     .recur-badge { color: var(--due-lightblue); }
 
     .add-list-btn {
@@ -1652,17 +1640,9 @@
       form.innerHTML = `
         <div class="add-card-input">
           <textarea placeholder="Enter card title (e.g. 'catchup db lec 26/10 16:10' or 'wash hair tomorrow')..."></textarea>
-          <button type="button" class="recur-toggle" title="Repeat weekly" aria-label="Repeat weekly" aria-pressed="false">
+          <button type="button" class="recur-toggle" title="Repeat weekly (uses the date in the title)" aria-label="Repeat weekly" aria-pressed="false">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>
           </button>
-        </div>
-        <div class="recur-panel" hidden>
-          <span>Repeat every</span>
-          <select class="recur-weekday" aria-label="Weekday">
-            ${WEEKDAY_NAMES.map((name, i) => `<option value="${i}">${name}</option>`).join("")}
-          </select>
-          <span>at</span>
-          <input type="time" class="recur-time" aria-label="Time" />
         </div>
         <div class="row">
           <button class="submit-btn">Add card</button>
@@ -1672,25 +1652,13 @@
       btnEl.replaceWith(form);
       const textarea = form.querySelector("textarea");
       const recurToggle = form.querySelector(".recur-toggle");
-      const recurPanel = form.querySelector(".recur-panel");
-      const recurWeekday = form.querySelector(".recur-weekday");
-      const recurTime = form.querySelector(".recur-time");
+      let recurring = false;
       textarea.focus();
 
       recurToggle.addEventListener("click", () => {
-        const enabling = recurPanel.hidden;
-        recurPanel.hidden = !enabling;
-        recurToggle.classList.toggle("active", enabling);
-        recurToggle.setAttribute("aria-pressed", String(enabling));
-        if (enabling) {
-          // Default to the date typed in the title, else today at the next full hour.
-          const { dueISO } = parseNaturalLanguageDate(textarea.value.trim() || " ");
-          const base = dueISO ? new Date(dueISO) : new Date(Date.now() + 3600000);
-          if (!dueISO) base.setMinutes(0);
-          const defaults = recurrenceFromDue(base);
-          recurWeekday.value = String(defaults.weekday);
-          recurTime.value = defaults.time;
-        }
+        recurring = !recurring;
+        recurToggle.classList.toggle("active", recurring);
+        recurToggle.setAttribute("aria-pressed", String(recurring));
         textarea.focus();
       });
 
@@ -1707,8 +1675,13 @@
 
         let dueISO = parsedDue;
         let recurrence = null;
-        if (!recurPanel.hidden && recurTime.value) {
-          dueISO = formatLocalDue(nextWeeklyOccurrence(Number(recurWeekday.value), recurTime.value));
+        if (recurring) {
+          // Repeat on the day/time typed in the title, else from now at the next full hour.
+          if (!dueISO) {
+            const nextHour = new Date(Date.now() + 3600000);
+            nextHour.setMinutes(0, 0, 0);
+            dueISO = formatLocalDue(nextHour);
+          }
           recurrence = { ...recurrenceFromDue(dueISO), listId };
         }
 
@@ -1747,10 +1720,6 @@
         } else if (e.key === "Escape") {
           renderBoard();
         }
-      });
-      recurPanel.addEventListener("keydown", (e) => {
-        if (e.key === "Enter") { e.preventDefault(); submit(); }
-        else if (e.key === "Escape") renderBoard();
       });
     }
 
