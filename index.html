@@ -425,7 +425,44 @@
       resize: none;
       height: 58px;
       background-color: var(--card-bg);
+      padding-right: 34px;
     }
+
+    .add-card-input { position: relative; }
+
+    .recur-toggle {
+      position: absolute;
+      top: 6px;
+      right: 6px;
+      width: 24px;
+      height: 24px;
+      padding: 0;
+      display: grid;
+      place-items: center;
+      border: none;
+      border-radius: 6px;
+      background: transparent;
+      color: var(--text-muted);
+      cursor: pointer;
+    }
+
+    .recur-toggle:hover { background: var(--control-bg-hover); color: var(--text-main); }
+    .recur-toggle.active { background: var(--control-bg-hover); color: var(--due-lightblue); }
+    .recur-toggle svg { width: 15px; height: 15px; }
+
+    .recur-panel {
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 6px;
+      font-size: 12.5px;
+      color: var(--text-muted);
+    }
+
+    .recur-panel select,
+    .recur-panel input { padding: 3px 6px; font-size: 12.5px; }
+
+    .recur-badge { color: var(--due-lightblue); }
 
     .add-list-btn {
       width: 272px;
@@ -723,6 +760,7 @@
           <input type="datetime-local" id="modal-due" onchange="updateModalDue(this.value)" />
           <button onclick="updateModalDue('')">Clear Due Date</button>
         </div>
+        <div class="row" id="modal-recurrence" style="font-size:12.5px; color:var(--text-muted); align-items:center;"></div>
       </div>
 
       <div class="modal-section">
@@ -1074,6 +1112,79 @@
       });
     }
 
+    // --- RECURRING (WEEKLY) CARDS ---
+    const WEEKDAY_NAMES = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+
+    function formatLocalDue(date) {
+      const pad = (n) => String(n).padStart(2, "0");
+      return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}`;
+    }
+
+    // First moment strictly after `after` that falls on `weekday` (0 = Sun) at `time` ("HH:MM").
+    function nextWeeklyOccurrence(weekday, time, after = new Date()) {
+      const [hours, minutes] = time.split(":").map(Number);
+      const date = new Date(after);
+      date.setHours(hours, minutes, 0, 0);
+      date.setDate(date.getDate() + ((weekday - date.getDay() + 7) % 7));
+      if (date <= after) date.setDate(date.getDate() + 7);
+      return date;
+    }
+
+    function describeRecurrence(recurrence) {
+      return `Every ${WEEKDAY_NAMES[recurrence.weekday]} at ${recurrence.time}`;
+    }
+
+    function recurrenceFromDue(due, base = {}) {
+      const date = new Date(due);
+      const pad = (n) => String(n).padStart(2, "0");
+      return {
+        ...base,
+        weekday: date.getDay(),
+        time: `${pad(date.getHours())}:${pad(date.getMinutes())}`,
+        seriesId: base.seriesId || "series-" + Date.now() + Math.random().toString(36).slice(2, 6),
+        spawned: false
+      };
+    }
+
+    // When a recurring card reaches its due moment (done or not), schedule next week's copy
+    // in the card's home list. Missed weeks are skipped: only the next upcoming one is created.
+    function scheduleRecurringCards(board, now) {
+      let changed = false;
+      const allCards = board.lists.flatMap((list) => list.cards);
+      for (const list of board.lists) {
+        for (const card of [...list.cards]) {
+          const rec = card.recurrence;
+          if (!rec || rec.spawned || !card.due || new Date(card.due) > now) continue;
+          rec.spawned = true;
+          changed = true;
+
+          const nextDue = formatLocalDue(nextWeeklyOccurrence(rec.weekday, rec.time, now));
+          const exists = allCards.some((c) => c.recurrence?.seriesId === rec.seriesId && c.due === nextDue);
+          if (exists) continue;
+
+          const isWorkList = (l) => !["due today", "done"].includes(l.name.toLowerCase());
+          const homeList = board.lists.find((l) => l.id === rec.listId && isWorkList(l))
+            || board.lists.find(isWorkList)
+            || list;
+          const nextCard = {
+            id: "card-" + Date.now() + Math.random().toString(36).slice(2, 6),
+            title: card.title,
+            description: card.description || "",
+            due: nextDue,
+            completed: false,
+            checklist: (card.checklist || []).map((item) => ({ ...item, done: false })),
+            links: [...(card.links || [])],
+            coverImage: card.coverImage || null,
+            recurrence: { ...rec, listId: homeList.id, spawned: false }
+          };
+          homeList.cards.push(nextCard);
+          allCards.push(nextCard);
+          sortListByDueAscending(homeList);
+        }
+      }
+      return changed;
+    }
+
     // Automation: Check if any incomplete cards have reached their due moment -> Move to top of "DUE TODAY"
     function runDueMomentAutomations() {
       if (!state) return;
@@ -1082,7 +1193,7 @@
 
       const now = new Date();
       const endOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 23, 59, 59);
-      let changed = false;
+      let changed = scheduleRecurringCards(board, now);
 
       const dueTodayList = board.lists.find((l) => l.name.toLowerCase() === "due today");
 
@@ -1480,9 +1591,10 @@
               <div class="card-title">${linkifyText(card.title)}</div>
             </div>
             ${
-              duePill || totalCheck > 0 || hasDesc || linksCount > 0
+              duePill || totalCheck > 0 || hasDesc || linksCount > 0 || card.recurrence
                 ? `<div class="card-badges">
                     ${duePill ? `<span class="${duePill.className}">${duePill.text}</span>` : ""}
+                    ${card.recurrence ? `<span class="badge-item recur-badge" title="${escapeHtml(describeRecurrence(card.recurrence))}">↻</span>` : ""}
                     ${hasDesc ? `<span class="badge-item" title="Has description">≡</span>` : ""}
                     ${linksCount > 0 ? `<span class="badge-item" title="Attached links">🔗 ${linksCount}</span>` : ""}
                     ${totalCheck > 0 ? `<span class="badge-item">☑ ${doneCheck}/${totalCheck}</span>` : ""}
@@ -1538,7 +1650,20 @@
       const form = document.createElement("div");
       form.className = "add-card-form";
       form.innerHTML = `
-        <textarea placeholder="Enter card title (e.g. 'catchup db lec 26/10 16:10' or 'wash hair tomorrow')..."></textarea>
+        <div class="add-card-input">
+          <textarea placeholder="Enter card title (e.g. 'catchup db lec 26/10 16:10' or 'wash hair tomorrow')..."></textarea>
+          <button type="button" class="recur-toggle" title="Repeat weekly" aria-label="Repeat weekly" aria-pressed="false">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>
+          </button>
+        </div>
+        <div class="recur-panel" hidden>
+          <span>Repeat every</span>
+          <select class="recur-weekday" aria-label="Weekday">
+            ${WEEKDAY_NAMES.map((name, i) => `<option value="${i}">${name}</option>`).join("")}
+          </select>
+          <span>at</span>
+          <input type="time" class="recur-time" aria-label="Time" />
+        </div>
         <div class="row">
           <button class="submit-btn">Add card</button>
           <button class="cancel-btn">Cancel</button>
@@ -1546,7 +1671,28 @@
       `;
       btnEl.replaceWith(form);
       const textarea = form.querySelector("textarea");
+      const recurToggle = form.querySelector(".recur-toggle");
+      const recurPanel = form.querySelector(".recur-panel");
+      const recurWeekday = form.querySelector(".recur-weekday");
+      const recurTime = form.querySelector(".recur-time");
       textarea.focus();
+
+      recurToggle.addEventListener("click", () => {
+        const enabling = recurPanel.hidden;
+        recurPanel.hidden = !enabling;
+        recurToggle.classList.toggle("active", enabling);
+        recurToggle.setAttribute("aria-pressed", String(enabling));
+        if (enabling) {
+          // Default to the date typed in the title, else today at the next full hour.
+          const { dueISO } = parseNaturalLanguageDate(textarea.value.trim() || " ");
+          const base = dueISO ? new Date(dueISO) : new Date(Date.now() + 3600000);
+          if (!dueISO) base.setMinutes(0);
+          const defaults = recurrenceFromDue(base);
+          recurWeekday.value = String(defaults.weekday);
+          recurTime.value = defaults.time;
+        }
+        textarea.focus();
+      });
 
       const submit = async () => {
         const raw = textarea.value.trim();
@@ -1556,8 +1702,15 @@
         const list = board.lists.find((l) => l.id === listId);
 
         // Automation 1: Natural language date extraction
-        const { cleanTitle, dueISO } = parseNaturalLanguageDate(raw);
+        const { cleanTitle, dueISO: parsedDue } = parseNaturalLanguageDate(raw);
         const detectedUrls = extractUrls(raw);
+
+        let dueISO = parsedDue;
+        let recurrence = null;
+        if (!recurPanel.hidden && recurTime.value) {
+          dueISO = formatLocalDue(nextWeeklyOccurrence(Number(recurWeekday.value), recurTime.value));
+          recurrence = { ...recurrenceFromDue(dueISO), listId };
+        }
 
         const newCard = {
           id: "card-" + Date.now() + Math.random().toString(36).slice(2, 6),
@@ -1567,7 +1720,8 @@
           completed: false,
           checklist: [],
           links: detectedUrls,
-          coverImage: null
+          coverImage: null,
+          ...(recurrence ? { recurrence } : {})
         };
 
         list.cards.push(newCard);
@@ -1593,6 +1747,10 @@
         } else if (e.key === "Escape") {
           renderBoard();
         }
+      });
+      recurPanel.addEventListener("keydown", (e) => {
+        if (e.key === "Enter") { e.preventDefault(); submit(); }
+        else if (e.key === "Escape") renderBoard();
       });
     }
 
@@ -1669,6 +1827,7 @@
       document.getElementById("modal-title").value = card.title;
       document.getElementById("modal-due").value = card.due || "";
       document.getElementById("modal-desc").value = card.description || "";
+      renderModalRecurrence();
       renderModalLinksAndChecklist();
       document.getElementById("card-modal").classList.add("open");
     }
@@ -1739,10 +1898,48 @@
       if (!ctx) return;
       ctx.card.due = val || null;
       document.getElementById("modal-due").value = val || "";
+      // Keep a weekly card's schedule in sync with its due date; clearing the date stops repeating.
+      if (ctx.card.recurrence) {
+        if (val) ctx.card.recurrence = recurrenceFromDue(val, ctx.card.recurrence);
+        else delete ctx.card.recurrence;
+      }
+      renderModalRecurrence();
       restoreCardFromDueToday(ctx);
       if (ctx.card.due) {
         sortListByDueAscending(ctx.list);
       }
+      await saveState();
+      renderBoard();
+      runDueMomentAutomations();
+    }
+
+    function renderModalRecurrence() {
+      const target = document.getElementById("modal-recurrence");
+      const card = findActiveCard()?.card;
+      if (!target || !card) return;
+      if (card.recurrence) {
+        target.innerHTML = `<span class="recur-badge">↻ ${escapeHtml(describeRecurrence(card.recurrence))}</span><button>Stop repeating</button>`;
+        target.querySelector("button").addEventListener("click", () => setModalRecurring(false));
+      } else if (card.due) {
+        target.innerHTML = `<button>↻ Repeat weekly</button>`;
+        target.querySelector("button").addEventListener("click", () => setModalRecurring(true));
+      } else {
+        target.innerHTML = "";
+      }
+    }
+
+    async function setModalRecurring(enabled) {
+      const ctx = findActiveCard();
+      if (!ctx) return;
+      if (enabled && ctx.card.due) {
+        const homeList = ctx.list.name.toLowerCase() === "due today"
+          ? ctx.board.lists.find((l) => l.id === ctx.card._previousListId) || ctx.list
+          : ctx.list;
+        ctx.card.recurrence = { ...recurrenceFromDue(ctx.card.due), listId: homeList.id };
+      } else {
+        delete ctx.card.recurrence;
+      }
+      renderModalRecurrence();
       await saveState();
       renderBoard();
       runDueMomentAutomations();
