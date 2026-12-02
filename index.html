@@ -720,6 +720,7 @@
       <button onclick="createNewBoard()">+ Board</button>
       <button onclick="deleteCurrentBoard()" title="Delete Board">🗑</button>
       <button onclick="openInviteModal()">Invite</button>
+      <button id="export-board-btn" onclick="exportBoardToClipboard(this)" title="Copy the whole board as text">Export</button>
     </div>
     <div class="header-right">
       <span class="user-chip" id="user-chip">Local mode</span>
@@ -2079,6 +2080,63 @@
       rememberActiveBoard(newBoard.id);
       await saveState();
       renderBoard();
+    }
+
+    function boardToText(board) {
+      const formatDue = (due) => {
+        const date = new Date(due);
+        const pad = (n) => String(n).padStart(2, "0");
+        const months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+        return `${WEEKDAY_NAMES[date.getDay()]} ${date.getDate()} ${months[date.getMonth()]} ${date.getFullYear()} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
+      };
+      const lines = [`# ${board.name}`];
+      for (const list of board.lists) {
+        lines.push("", `## ${list.name} (${list.cards.length})`);
+        if (!list.cards.length) lines.push("(no cards)");
+        for (const card of list.cards) {
+          const meta = [];
+          if (card.due) meta.push(`due ${formatDue(card.due)}`);
+          if (card.recurrence) meta.push(`repeats ${describeRecurrence(card.recurrence).replace(/^Every/, "every")}`);
+          lines.push(`- [${card.completed ? "x" : " "}] ${card.title}${meta.length ? ` (${meta.join(", ")})` : ""}`);
+          const desc = (card.description || "").trim();
+          if (desc) desc.split("\n").forEach((line) => lines.push(`    ${line}`));
+          (card.checklist || []).forEach((item) => lines.push(`    - [${item.done ? "x" : " "}] ${item.text}`));
+          (card.links || []).forEach((link) => lines.push(`    ${link}`));
+        }
+      }
+      return lines.join("\n") + "\n";
+    }
+
+    async function copyText(text) {
+      try {
+        await navigator.clipboard.writeText(text);
+      } catch {
+        // Fallback for browsers/web views without the async clipboard API.
+        const area = document.createElement("textarea");
+        area.value = text;
+        area.style.position = "fixed";
+        area.style.opacity = "0";
+        document.body.appendChild(area);
+        area.select();
+        const ok = document.execCommand("copy");
+        area.remove();
+        if (!ok) throw new Error("Clipboard unavailable");
+      }
+    }
+
+    async function exportBoardToClipboard(button) {
+      const board = getActiveBoard();
+      if (!board) return;
+      const original = "Export";
+      try {
+        await copyText(boardToText(board));
+        button.textContent = "Copied!";
+      } catch (error) {
+        console.error(error);
+        button.textContent = "Copy failed";
+      }
+      clearTimeout(button._resetTimer);
+      button._resetTimer = setTimeout(() => { button.textContent = original; }, 1600);
     }
 
     async function switchBoard(boardId) {
