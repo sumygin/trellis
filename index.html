@@ -430,6 +430,23 @@
 
     .add-card-input { position: relative; }
 
+    .paste-preview {
+      max-width: 100%;
+      max-height: 135px;
+      object-fit: contain;
+      align-self: flex-start;
+      border-radius: 5px;
+    }
+
+    .paste-preview[hidden] { display: none; }
+
+    #modal-image img {
+      display: block;
+      max-width: 100%;
+      max-height: 50vh;
+      border-radius: 6px;
+    }
+
     .recur-toggle {
       position: absolute;
       top: 6px;
@@ -742,6 +759,8 @@
         <input type="text" id="modal-title" onchange="saveModalTitle()" />
         <button onclick="closeModal()">✕</button>
       </div>
+
+      <div class="modal-section" id="modal-image" hidden></div>
 
       <div class="modal-section">
         <label>Due Date & Time</label>
@@ -1164,6 +1183,7 @@
             checklist: (card.checklist || []).map((item) => ({ ...item, done: false })),
             links: [...(card.links || [])],
             coverImage: card.coverImage || null,
+            ...(card.hasPastedImage ? { hasPastedImage: true } : {}),
             recurrence: { ...rec, listId: homeList.id, spawned: false }
           };
           homeList.cards.push(nextCard);
@@ -1635,6 +1655,42 @@
       if (addButton) showAddCardForm(listId, addButton);
     }
 
+    // Returns a pasted image file, or null when the clipboard holds text
+    // (Office apps attach a picture alongside copied text).
+    function getPastedImage(clipboardData) {
+      if (!clipboardData || clipboardData.getData("text/plain")) return null;
+      const types = ["image/png", "image/jpeg", "image/webp", "image/gif"];
+      return [...clipboardData.files].find((file) => types.includes(file.type)) || null;
+    }
+
+    async function uploadCardImage(file, boardId) {
+      const extension = file.type.split("/")[1];
+      const name = `card-${Date.now()}-${Math.random().toString(36).slice(2, 10)}.${extension}`;
+      if (supabaseClient && authUser) {
+        // Shares the backgrounds bucket: its policy allows uploads under the user's own folder.
+        const storage = supabaseClient.storage.from("board-backgrounds");
+        const path = `${authUser.id}/${boardId}-${name}`;
+        const { error } = await storage.upload(path, file, { contentType: file.type });
+        if (error) throw error;
+        return storage.getPublicUrl(path).data.publicUrl;
+      }
+      const data = await new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(reader.result);
+        reader.onerror = () => reject(reader.error);
+        reader.readAsDataURL(file);
+      });
+      const res = await fetch("/api/upload-bg", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ filename: name, data })
+      });
+      if (!res.ok || !res.headers.get("Content-Type")?.includes("application/json")) {
+        throw new Error("sign in to add images");
+      }
+      return new URL((await res.json()).url, window.location.origin).href;
+    }
+
     function showAddCardForm(listId, btnEl) {
       const form = document.createElement("div");
       form.className = "add-card-form";
@@ -1645,6 +1701,7 @@
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>
           </button>
         </div>
+        <img class="paste-preview" alt="Pasted image" hidden>
         <div class="row">
           <button class="submit-btn">Add card</button>
           <button class="cancel-btn">Cancel</button>
@@ -1653,8 +1710,23 @@
       btnEl.replaceWith(form);
       const textarea = form.querySelector("textarea");
       const recurToggle = form.querySelector(".recur-toggle");
+      const pastePreview = form.querySelector(".paste-preview");
+      const submitBtn = form.querySelector(".submit-btn");
       let recurring = false;
+      let pastedImage = null;
+      let submitting = false;
       textarea.focus();
+
+      textarea.addEventListener("paste", (event) => {
+        const image = getPastedImage(event.clipboardData);
+        if (!image) return;
+        event.preventDefault();
+        pastedImage = image;
+        const previewUrl = URL.createObjectURL(image);
+        pastePreview.onload = () => URL.revokeObjectURL(previewUrl);
+        pastePreview.src = previewUrl;
+        pastePreview.hidden = false;
+      });
 
       recurToggle.addEventListener("click", () => {
         recurring = !recurring;
@@ -1664,11 +1736,32 @@
       });
 
       const submit = async () => {
+        if (submitting) return;
         const raw = textarea.value.trim();
-        if (!raw) return renderBoard();
+        if (!raw && !pastedImage) return renderBoard();
 
+        const boardId = getActiveBoard().id;
+        let imageUrl = null;
+        if (pastedImage) {
+          submitting = true;
+          submitBtn.disabled = true;
+          submitBtn.textContent = "Uploading…";
+          try {
+            imageUrl = await uploadCardImage(pastedImage, boardId);
+          } catch (error) {
+            alert(`Image upload failed: ${error.message}`);
+            return;
+          } finally {
+            submitting = false;
+            submitBtn.disabled = false;
+            submitBtn.textContent = "Add card";
+          }
+        }
+
+        // Look these up after the upload: the board may have been reloaded meanwhile.
         const board = getActiveBoard();
-        const list = board.lists.find((l) => l.id === listId);
+        const list = board.id === boardId && board.lists.find((l) => l.id === listId);
+        if (!list) return alert("This list is no longer open, so the card was not added.");
 
         // Automation 1: Natural language date extraction
         const { cleanTitle, dueISO: parsedDue } = parseNaturalLanguageDate(raw);
@@ -1694,7 +1787,8 @@
           completed: false,
           checklist: [],
           links: detectedUrls,
-          coverImage: null,
+          coverImage: imageUrl,
+          ...(imageUrl ? { hasPastedImage: true } : {}),
           ...(recurrence ? { recurrence } : {})
         };
 
@@ -1797,6 +1891,12 @@
       document.getElementById("modal-title").value = card.title;
       document.getElementById("modal-due").value = card.due || "";
       document.getElementById("modal-desc").value = card.description || "";
+      const imageUrl = card.hasPastedImage ? safeExternalUrl(card.coverImage) : "";
+      const modalImage = document.getElementById("modal-image");
+      modalImage.hidden = !imageUrl;
+      modalImage.innerHTML = imageUrl
+        ? `<a href="${escapeHtml(imageUrl)}" target="_blank" rel="noopener noreferrer"><img src="${escapeHtml(imageUrl)}" alt="Pasted image"></a>`
+        : "";
       renderModalRecurrence();
       renderModalLinksAndChecklist();
       document.getElementById("card-modal").classList.add("open");
@@ -1962,7 +2062,7 @@
       const ctx = findActiveCard();
       if (!ctx) return;
       ctx.card.links.splice(idx, 1);
-      ctx.card.coverImage = null;
+      if (!ctx.card.hasPastedImage) ctx.card.coverImage = null;
       await saveState();
       renderModalLinksAndChecklist();
       renderBoard();
@@ -2097,11 +2197,12 @@
           const meta = [];
           if (card.due) meta.push(`due ${formatDue(card.due)}`);
           if (card.recurrence) meta.push(`repeats ${describeRecurrence(card.recurrence).replace(/^Every/, "every")}`);
-          lines.push(`- [${card.completed ? "x" : " "}] ${card.title}${meta.length ? ` (${meta.join(", ")})` : ""}`);
+          lines.push(`- [${card.completed ? "x" : " "}] ${card.title || "(image)"}${meta.length ? ` (${meta.join(", ")})` : ""}`);
           const desc = (card.description || "").trim();
           if (desc) desc.split("\n").forEach((line) => lines.push(`    ${line}`));
           (card.checklist || []).forEach((item) => lines.push(`    - [${item.done ? "x" : " "}] ${item.text}`));
           (card.links || []).forEach((link) => lines.push(`    ${link}`));
+          if (card.hasPastedImage) lines.push(`    ${card.coverImage}`);
         }
       }
       return lines.join("\n") + "\n";
