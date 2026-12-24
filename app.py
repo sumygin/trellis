@@ -115,7 +115,9 @@ class TrelloHandler(http.server.SimpleHTTPRequestHandler):
         if self.path == "/api/config":
             payload = {
                 "supabaseUrl": os.environ.get("SUPABASE_URL", ""),
-                "supabaseAnonKey": os.environ.get("SUPABASE_ANON_KEY", "")
+                "supabaseAnonKey": os.environ.get("SUPABASE_ANON_KEY", ""),
+                # Only this server has /api/preview. The page hides link previews elsewhere.
+                "linkPreviews": True
             }
             self.send_response(200)
             self.send_header("Content-Type", "application/json")

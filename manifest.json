@@ -1,0 +1,19 @@
+{
+  "id": "/",
+  "name": "Trellis",
+  "short_name": "Trellis",
+  "description": "Boards, lists and cards for everyday tasks.",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#0d0f10",
+  "theme_color": "#0d0f10",
+  "icons": [
+    {
+      "src": "/favicon.png",
+      "sizes": "2048x2048",
+      "type": "image/png",
+      "purpose": "any"
+    }
+  ]
+}

@@ -3,7 +3,7 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "test": "node --test --test-concurrency=1 *.test.mjs e2e/*.test.mjs",
+    "test": "node --test --test-force-exit --test-concurrency=1 *.test.mjs e2e/*.test.mjs",
     "test:unit": "node --test *.test.mjs"
   },
   "devDependencies": { "@electric-sql/pglite": "0.3.0", "playwright-core": "1.49.1" }

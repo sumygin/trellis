@@ -11,7 +11,8 @@ I couldn't find a decent todo list app that provided the features I needed for f
 - **Real-Time Collaborative Sync:** Board mutations are persisted as PostgreSQL `JSONB` documents and broadcast instantaneously to active board members via Supabase Realtime channels.
 - **Dual-Mode Storage Engine:** Automatically falls back to local `data.json` file persistence when run offline via `python3 app.py`, allowing instant local use without external database dependencies.
 - **Fine-Grained Access Control:** Enforces database-level Row-Level Security (RLS) across boards, member roles, invitations, and custom background storage buckets while exposing only the public anonymous key to the client.
-- **Rich Card Primitives:** Supports nested checklists, due dates, descriptions, attached URLs with automated link-preview images, and custom board backgrounds.
+- **Conflict-Safe Saving:** Each save checks the board's revision. If another device saved first, the changes are merged. Unsaved work stays in the browser until it can be sent.
+- **Rich Card Primitives:** Supports nested checklists, due dates, descriptions, attached URLs (with preview images in local mode), and custom board backgrounds.
 - **Native `syntgrid` Bridge:** Built-in cross-origin session handoff and a token-minified REST API designed specifically to feed board state into LLM context windows with minimal token overhead.
 
 ## Architecture & Security Model
@@ -24,6 +25,7 @@ I couldn't find a decent todo list app that provided the features I needed for f
 
 - **Local data:** `python3 app.py` creates your own `data.json`, which git ignores. To start from the sample instead, copy `data.sample.json` to `data.json`.
 - **Database changes:** run the files in `supabase/migrations` in name order. `supabase/schema.sql` is the full result, for new projects.
+- **App tests:** `cd tests && npm install && npm test`. The browser tests need Google Chrome and use a local stand-in for Supabase.
 - **Database tests:** `cd supabase/tests && npm install && npm test`. They use an in-memory Postgres and never connect to Supabase.
 
 ## `syntgrid` Board API
