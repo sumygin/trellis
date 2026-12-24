@@ -31,3 +31,14 @@ test("weekly copy: one per week, same id everywhere, wall-clock time across cloc
   assert.equal(one.lists[1].cards.length, 1);
   assert.equal(one.lists[1].cards[0].due, "2027-03-29T09:00");
 });
+test("monthly copy: short months use their last day, then the real day returns", () => {
+  const b = board(card("m", "2027-01-31T09:00", { recurrence: { every: "month", day: 31, weekday: 0, time: "09:00", seriesId: "s", listId: "t", spawned: false } }));
+  const dates = [];
+  for (const now of [new Date(2027, 0, 31, 9, 1), new Date(2027, 1, 28, 9, 1), new Date(2027, 2, 31, 9, 1), new Date(2027, 11, 31, 9, 1)]) {
+    applyAutomations(b, now);
+    assert.equal(applyAutomations(b, now), false, "one copy only");
+    dates.push(b.lists[1].cards.at(-1).due);
+  }
+  // The last step also shows that months missed while away are skipped, across a new year.
+  assert.deepEqual(dates, ["2027-02-28T09:00", "2027-03-31T09:00", "2027-04-30T09:00", "2028-01-31T09:00"]);
+});

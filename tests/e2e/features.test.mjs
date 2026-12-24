@@ -35,7 +35,7 @@ test("the detected date is shown before saving and can be removed", async () => 
   assert.equal((await stored("fri 9:00 is a song")).due, null);
 });
 
-test("weekly repeat shows its first date", async () => {
+test("the repeat button goes from weekly to monthly to off", async () => {
   await server.seed(lists());
   const page = await device("owner");
   const form = page.locator(".add-card-form");
@@ -43,8 +43,26 @@ test("weekly repeat shows its first date", async () => {
   await form.locator("textarea").fill("water plants");
   await form.locator(".recur-toggle").click();
   assert.match(await form.locator(".date-chip").textContent(), /Weekly from Thu 24 Dec 2026, 13:00/);
+  await form.locator(".recur-toggle").click();
+  assert.match(await form.locator(".date-chip").textContent(), /Monthly from Thu 24 Dec 2026, 13:00/);
+  await form.locator(".recur-toggle").click();
+  assert.ok(await form.locator(".date-chip").isHidden());
+  await form.locator(".recur-toggle").click();
   await form.locator(".date-chip").click();
-  assert.equal(await form.locator(".recur-toggle").getAttribute("aria-pressed"), "false");
+  assert.equal(await form.locator(".recur-toggle").getAttribute("aria-label"), "Repeat: off");
+
+  await form.locator("textarea").fill("rent 31/12 9:00");
+  await form.locator(".recur-toggle").click();
+  await form.locator(".recur-toggle").click();
+  await form.locator(".submit-btn").click();
+  await saved(page);
+  assert.deepEqual([(await stored("rent")).recurrence.every, (await stored("rent")).recurrence.day], ["month", 31]);
+  await openCard(page, "rent");
+  assert.match(await page.textContent("#modal-recurrence"), /Every month on the 31st at 09:00/);
+  await page.click("#modal-recurrence button:text-is('Stop repeating')");
+  await page.click("#modal-recurrence button:text-is('Repeat monthly')");
+  await saved(page);
+  assert.equal((await stored("rent")).recurrence.every, "month");
 });
 
 test("renaming a card never changes its date unseen", async () => {

@@ -186,10 +186,12 @@ def parse_due(value):
     raise ToolError(f"{value!r} is not a valid due date. Use local time such as 2026-12-24T19:00, without a time zone.")
 
 
-def recurrence_from(due, base=None):
+def recurrence_from(due, base):
     date = datetime.strptime(due, "%Y-%m-%dT%H:%M")
     return {
-        **(base or {"seriesId": new_id("series")}),
+        "seriesId": new_id("series"),
+        **base,
+        **({"day": date.day} if base.get("every") == "month" else {}),
         "weekday": date.isoweekday() % 7,  # 0 is Sunday
         "time": due[11:],
         "spawned": False,
@@ -230,7 +232,7 @@ def get_board(boards, args):
             if card.get("completed"):
                 item["completed"] = True
             if card.get("recurrence"):
-                item["repeats_weekly"] = True
+                item["repeats"] = "monthly" if card["recurrence"].get("every") == "month" else "weekly"
             if card.get("imagePath") or card.get("hasPastedImage"):
                 item["has_image"] = True
             if card.get("checklist"):
@@ -250,16 +252,16 @@ def add_cards(boards, args):
     cards = []
     for item in args["cards"]:
         due = parse_due(item["due"]) if item.get("due") else None
-        if item.get("repeat_weekly") and not due:
-            raise ToolError("A weekly card needs a due date for its first time.")
+        if item.get("repeat") and not due:
+            raise ToolError("A repeating card needs a due date for its first time.")
         card = {
             "id": new_id("card"), "title": " ".join(item["title"].split()), "description": item.get("description", ""), "due": due,
             "completed": False, "checklist": checklist_items(item.get("checklist", [])), "links": [], "coverImage": None,
         }
         if not card["title"]:
             raise ToolError("Every card needs a title.")
-        if item.get("repeat_weekly"):
-            card["recurrence"] = recurrence_from(due)
+        if item.get("repeat"):
+            card["recurrence"] = recurrence_from(due, {"every": "month"} if item["repeat"] == "monthly" else {})
         cards.append((card, item.get("list")))
 
     def edit(data):
@@ -380,14 +382,14 @@ TOOLS = {entry["listing"]["name"]: entry for entry in (
             "due": text(DUE, 30),
             "description": text("Longer notes.", 20000),
             "checklist": ITEMS,
-            "repeat_weekly": {"type": "boolean", "description": "Repeat every week on the same day and time as due."},
+            "repeat": {"type": "string", "enum": ["weekly", "monthly"], "maxLength": 10, "description": "Repeat on the same weekday or day of the month, and time, as due. Shorter months use their last day."},
         }, ["title"])},
     }, ["board", "cards"])),
     tool(update_card, "Edit a card", "Changes a card's title, notes, due date or checklist. Only the given fields change.", schema({
         "board": BOARD, "card_id": CARD,
         "title": text("New title."),
         "description": text("New notes. Replaces the current ones.", 20000),
-        "due": text(DUE + " An empty string removes the date and stops a weekly repeat.", 30),
+        "due": text(DUE + " An empty string removes the date and stops a repeat.", 30),
         "add_checklist_items": ITEMS, "check_items": ITEM_IDS, "uncheck_items": ITEM_IDS,
     }, ["board", "card_id"])),
     tool(complete_card, "Complete a card", "Marks a card as completed and moves it to Done. With completed false it is marked as not done and stays in its list.", schema({
@@ -420,6 +422,8 @@ def check(value, rule, name="arguments"):
             check(item, rule["items"], name)
     elif rule["type"] == "string" and len(value) > rule["maxLength"]:
         raise ToolError(f"{name} is longer than {rule['maxLength']} characters.")
+    elif "enum" in rule and value not in rule["enum"]:
+        raise ToolError(f"{name} must be one of: {', '.join(rule['enum'])}.")
 
 
 # --- MCP over HTTP ---

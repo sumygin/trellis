@@ -408,6 +408,13 @@
       box-shadow: 0 4px 14px rgba(0, 0, 0, 0.25);
     }
 
+    .spark { position: fixed; z-index: 70; pointer-events: none; }
+
+    /* Shown for a moment before a completed card leaves */
+    .celebrating { box-shadow: 0 0 0 1.5px rgba(97, 189, 79, 0.75), 0 6px 24px rgba(97, 189, 79, 0.28); }
+    .card-title { background: linear-gradient(currentColor, currentColor) no-repeat 0 55% / 0 1.5px; }
+    .celebrating .card-title { background-size: 100% 1.5px; transition: background-size 0.26s var(--ease), color 0.26s; }
+
     .card-ghost { position: fixed; z-index: 60; margin: 0; pointer-events: none; box-shadow: 0 10px 30px rgba(0, 0, 0, 0.35); background: #2b2f33; }
 
     .card.dragging {
@@ -861,6 +868,7 @@
         <button role="menuitem" class="narrow-only" onclick="exportBoardToClipboard(document.getElementById('export-board-btn'))">Copy board as text</button>
         <button role="menuitem" onclick="document.getElementById('bg-upload').click()">Upload background</button>
         <button role="menuitem" onclick="clearBackground()">Clear background</button>
+        <button role="menuitemcheckbox" id="sound-toggle" onclick="toggleSound()"></button>
         <button role="menuitem" class="menu-danger" onclick="deleteCurrentBoard()">Delete board</button>
       </div>
       <input type="file" id="bg-upload" accept="image/*" style="display:none" onchange="uploadBackground(this)" />
@@ -1244,7 +1252,8 @@
       });
     }
 
-    // --- RECURRING (WEEKLY) CARDS ---
+    // --- RECURRING CARDS ---
+    // Weekly by default. Monthly ones have `every: "month"` and the day of the month.
     const WEEKDAY_NAMES = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
 
     // First moment strictly after `after` that falls on `weekday` (0 = Sun) at `time` ("HH:MM").
@@ -1257,7 +1266,26 @@
       return date;
     }
 
+    // The same for a day of the month. Shorter months use their last day.
+    function nextMonthlyOccurrence(day, time, after = new Date()) {
+      const [hours, minutes] = time.split(":").map(Number);
+      for (let month = after.getMonth(); ; month++) {
+        const lastDay = new Date(after.getFullYear(), month + 1, 0).getDate();
+        const date = new Date(after.getFullYear(), month, Math.min(day, lastDay), hours, minutes);
+        if (date > after) return date;
+      }
+    }
+
+    function nextOccurrence(rec, after) {
+      return rec.every === "month" ? nextMonthlyOccurrence(rec.day, rec.time, after) : nextWeeklyOccurrence(rec.weekday, rec.time, after);
+    }
+
     function describeRecurrence(recurrence) {
+      if (recurrence.every === "month") {
+        const { day } = recurrence;
+        const ending = day > 10 && day < 14 ? "th" : ["th", "st", "nd", "rd"][day % 10] || "th";
+        return `Every month on the ${day}${ending} at ${recurrence.time}`;
+      }
       return `Every ${WEEKDAY_NAMES[recurrence.weekday]} at ${recurrence.time}`;
     }
 
@@ -1267,14 +1295,15 @@
       return {
         ...base,
         weekday: date.getDay(),
+        ...(base.every === "month" ? { day: date.getDate() } : {}),
         time: `${pad(date.getHours())}:${pad(date.getMinutes())}`,
         seriesId: base.seriesId || "series-" + Date.now() + Math.random().toString(36).slice(2, 6),
         spawned: false
       };
     }
 
-    // When a recurring card reaches its due moment (done or not), schedule next week's copy
-    // in the card's home list. Missed weeks are skipped: only the next upcoming one is created.
+    // When a recurring card reaches its due moment (done or not), schedule the next copy
+    // in the card's home list. Missed ones are skipped: only the next upcoming one is created.
     function scheduleRecurringCards(board, now) {
       let changed = false;
       const allCards = board.lists.flatMap((list) => list.cards);
@@ -1285,7 +1314,7 @@
           rec.spawned = true;
           changed = true;
 
-          const nextDue = formatLocalDue(nextWeeklyOccurrence(rec.weekday, rec.time, now));
+          const nextDue = formatLocalDue(nextOccurrence(rec, now));
           const exists = allCards.some((c) => c.id === `card-${rec.seriesId}-${nextDue.replace(/\D/g, "")}` || c.recurrence?.seriesId === rec.seriesId && c.due === nextDue);
           if (exists) continue;
 
@@ -2329,7 +2358,7 @@
       if (undo) {
         const button = document.createElement("button");
         button.textContent = "Undo";
-        button.addEventListener("click", () => { close(); undo(); });
+        button.addEventListener("click", () => { close(); playSound("undo"); undo(); });
         toast.append(button);
       }
       toasts.append(toast);
@@ -2424,14 +2453,23 @@
           const old = before.cards.get(id);
           seen.add(id);
           const visible = rect.bottom > view.top && rect.top < view.bottom;
+          const flight = flights.get(id);
+          if (flight) {
+            // Redrawn in mid-air: carry on from where the card is now.
+            const now = flight.ghost.getBoundingClientRect();
+            flight.stop();
+            flyCard(element, now, rect, visible, flight.kind);
+            continue;
+          }
           if (!old) {
-            if (visible && oldList) element.animate([{ opacity: 0, transform: "translateY(-8px) scale(0.94)" }, { opacity: 1, transform: "none" }], { duration: 260, easing: EASE });
+            if (visible && launch?.id === id) flyCard(element, launch.rect, rect, true, "add");
+            else if (visible && oldList) element.animate([{ opacity: 0, transform: "translateY(-8px) scale(0.94)" }, { opacity: 1, transform: "none" }], { duration: 260, easing: EASE });
             continue;
           }
           if (!old.completed && element.querySelector(".completed")) element.classList.add("just-completed");
           const from = dropPoint?.id === id ? { left: dropPoint.x - rect.width / 2, top: dropPoint.y - 20, width: rect.width } : old.rect;
           if (old.listId !== list.dataset.listId || dropPoint?.id === id) {
-            if (old.visible) flyCard(element, from, rect, visible);
+            if (old.visible) flyCard(element, from, rect, visible, completing.has(id) ? "complete" : "move");
             continue;
           }
           const x = from.left - rect.left - listShift;
@@ -2457,20 +2495,169 @@
       return ghost;
     }
 
+    const flights = new Map(); // Cards in the air: id -> { ghost, kind, stop }
+    const completing = new Set(); // Cards this person has just completed
+    let launch = null; // The form a new card starts from: { id, rect }
+
+    const FLIGHTS = {
+      move: { duration: 420, lift: 8, tilt: 0, easing: EASE },
+      add: { duration: 460, lift: 14, tilt: -1.5, easing: "cubic-bezier(0.3, 1.25, 0.5, 1)" },
+      complete: { duration: 560, lift: 46, tilt: 3, easing: "cubic-bezier(0.45, 0.05, 0.25, 1)" }
+    };
+
     // Lists clip their cards, so a card changing lists travels as a copy above the board.
-    function flyCard(element, from, to, visible) {
+    function flyCard(element, from, to, visible, kind = "move") {
+      const { duration, lift, tilt, easing } = FLIGHTS[kind];
+      const id = element.dataset.cardId;
       const ghost = makeGhost(element, to);
       const x = from.left - to.left;
       const y = from.top - to.top;
       element.style.opacity = "0";
-      ghost.animate([
+      const animation = ghost.animate([
         { transform: `translate(${x}px, ${y}px)`, opacity: 1 },
-        { transform: `translate(${x / 2}px, ${y / 2 - 8}px) scale(1.03)`, opacity: 1, offset: 0.5 },
+        { transform: `translate(${x / 2}px, ${y / 2 - lift}px) scale(1.04) rotate(${tilt}deg)`, opacity: 1, offset: 0.5 },
         { transform: "none", opacity: visible ? 1 : 0 }
-      ], { duration: 420, easing: EASE, fill: "forwards" }).finished.finally(() => {
+      ], { duration, easing, fill: "forwards" });
+      const stop = () => {
+        animation.onfinish = null;
+        animation.cancel();
         ghost.remove();
         element.style.opacity = "";
-      });
+        flights.delete(id);
+      };
+      flights.set(id, { ghost, kind, stop });
+      animation.onfinish = () => {
+        stop();
+        completing.delete(id);
+        if (kind === "move" || !visible || !element.isConnected) return;
+        element.animate([
+          { transform: "scale(1.03, 0.94)" }, { transform: "scale(0.985, 1.03)", offset: 0.45 }, { transform: "none" }
+        ], { duration: 260, easing: "ease-out" });
+        const colour = kind === "add" ? "87, 157, 255" : "97, 189, 79";
+        element.animate([
+          { boxShadow: `0 0 0 0 rgba(${colour}, 0.6)` }, { boxShadow: `0 0 0 12px rgba(${colour}, 0)` }
+        ], { duration: 480, easing: "ease-out" });
+        playSound("land");
+      };
+    }
+
+    // A ring and sparks that shoot out of a point and fall.
+    function burst(x, y, { count = 14, reach = 60, size = 6 } = {}) {
+      if (!canAnimate()) return;
+      const colours = ["#61bd4f", "#8fe07e", "#579dff", "#f5cd47", "#ff8ed4"];
+      const add = (style, frames, timing) => {
+        const spark = document.createElement("i");
+        spark.className = "spark";
+        spark.setAttribute("aria-hidden", "true");
+        Object.assign(spark.style, style);
+        document.body.append(spark);
+        spark.animate(frames, { fill: "both", ...timing }).onfinish = () => spark.remove();
+      };
+      add({ left: `${x - 12}px`, top: `${y - 12}px`, width: "24px", height: "24px", borderRadius: "50%", border: "2px solid #61bd4f" },
+        [{ transform: "scale(0.4)", opacity: 0.9 }, { transform: `scale(${reach / 20})`, opacity: 0 }], { duration: 480, easing: EASE });
+      for (let i = 0; i < count; i++) {
+        const angle = (i + Math.random() * 0.7) / count * Math.PI * 2;
+        const distance = reach * (0.55 + Math.random() * 0.6);
+        const [dx, dy] = [Math.cos(angle) * distance, Math.sin(angle) * distance];
+        const width = size * (0.6 + Math.random() * 0.7);
+        const turn = Math.random() * 540 - 270;
+        add({ left: `${x - width / 2}px`, top: `${y - width / 2}px`, width: `${width}px`, height: `${i % 2 ? width : width * 0.55}px`, borderRadius: i % 3 ? "2px" : "50%", background: colours[i % colours.length] }, [
+          { transform: "translate(0, 0) scale(0.3)", opacity: 1, easing: "cubic-bezier(0.1, 0.8, 0.3, 1)" },
+          { transform: `translate(${dx}px, ${dy}px) rotate(${turn / 2}deg)`, opacity: 1, offset: 0.45, easing: "ease-in" },
+          { transform: `translate(${dx * 1.15}px, ${dy + reach * 0.7}px) rotate(${turn}deg) scale(0.5)`, opacity: 0 }
+        ], { duration: 650 + Math.random() * 350 });
+      }
+    }
+
+    // --- Sound effects, made in the browser so there is nothing to download ---
+    const SOUND_KEY = "trellis-sound";
+    let soundOn = true;
+    try { soundOn = localStorage.getItem(SOUND_KEY) !== "off"; } catch {}
+    let audio = null;
+    let streak = 0;
+    let lastCompletedAt = 0;
+
+    function toggleSound() {
+      soundOn = !soundOn;
+      try { localStorage.setItem(SOUND_KEY, soundOn ? "on" : "off"); } catch {}
+      showSoundSetting();
+      playSound("complete");
+    }
+    function showSoundSetting() {
+      const button = document.getElementById("sound-toggle");
+      button.textContent = `Sounds: ${soundOn ? "on" : "off"}`;
+      button.setAttribute("aria-checked", String(soundOn));
+    }
+    showSoundSetting();
+
+    function playSound(name, step = 0) {
+      if (!soundOn || document.hidden) return;
+      try {
+        if (!audio) {
+          const context = new AudioContext();
+          const output = context.createDynamicsCompressor(); // Keeps overlapping sounds from distorting
+          output.connect(context.destination);
+          audio = { context, output };
+        }
+        if (audio.context.state !== "running") audio.context.resume().catch(() => {});
+        renderSound(audio.context, audio.output, name, step);
+      } catch {} // Sound is a bonus: never let it break an action.
+    }
+
+    function renderSound(context, output, name, step = 0) {
+      const start = context.currentTime + 0.005;
+      const tone = (frequency, at, length, volume, { type = "sine", to = frequency } = {}) => {
+        const oscillator = context.createOscillator();
+        const gain = context.createGain();
+        oscillator.type = type;
+        oscillator.frequency.setValueAtTime(frequency, start + at);
+        if (to !== frequency) oscillator.frequency.exponentialRampToValueAtTime(to, start + at + length * 0.6);
+        gain.gain.setValueAtTime(0.0001, start + at);
+        gain.gain.exponentialRampToValueAtTime(volume, start + at + 0.006);
+        gain.gain.exponentialRampToValueAtTime(0.0001, start + at + length);
+        oscillator.connect(gain).connect(output);
+        oscillator.start(start + at);
+        oscillator.stop(start + at + length + 0.02);
+      };
+      // Like a marimba bar: a soft body, a short bright attack
+      const bell = (frequency, at, volume, length = 0.5) => {
+        tone(frequency, at, length, volume);
+        tone(frequency * 4, at, length * 0.25, volume * 0.22);
+        tone(frequency * 2, at, length * 0.6, volume * 0.18, { type: "triangle" });
+      };
+      const scale = [523.25, 587.33, 659.25, 783.99, 880, 1046.5, 1174.66, 1318.51];
+      const root = scale[Math.min(step, scale.length - 1)];
+      const sounds = {
+        add: () => { tone(300, 0, 0.13, 0.16, { to: 720 }); tone(1300, 0.05, 0.07, 0.035); },
+        land: () => tone(170, 0, 0.13, 0.15, { to: 75 }),
+        complete: () => { bell(root, 0, 0.17); bell(root * 1.5, 0.075, 0.15); bell(root * 2, 0.15, 0.15, 0.75); },
+        clear: () => {
+          [523.25, 659.25, 783.99, 1046.5, 1318.51, 1567.98].forEach((note, i) => bell(note, i * 0.075, 0.13, 0.8));
+          [523.25, 783.99, 1046.5].forEach((note) => bell(note, 0.52, 0.1, 1.5));
+        },
+        check: () => bell(880, 0, 0.1, 0.22),
+        undo: () => { tone(620, 0, 0.1, 0.1, { to: 430 }); tone(430, 0.08, 0.14, 0.1, { to: 310 }); },
+        remove: () => tone(330, 0, 0.18, 0.13, { to: 110, type: "triangle" })
+      };
+      sounds[name]();
+    }
+
+    // Runs at the click, before anything is saved or redrawn, so it feels instant.
+    function celebrate(cardId, { toggle, cleared }) {
+      const now = Date.now();
+      streak = now - lastCompletedAt < 20000 ? streak + 1 : 0;
+      lastCompletedAt = now;
+      playSound(cleared ? "clear" : "complete", streak);
+      navigator.vibrate?.(cleared ? [12, 60, 12, 60, 24] : 12);
+      const card = toggle?.closest(".card");
+      if (!card || !canAnimate()) return 0;
+      const { left, top, width, height } = toggle.getBoundingClientRect();
+      completing.add(cardId);
+      toggle.classList.add("completed");
+      toggle.innerHTML = ICONS.check;
+      card.classList.add("just-completed", "celebrating");
+      burst(left + width / 2, top + height / 2, cleared ? { count: 54, reach: 190, size: 10 } : { count: 14 + Math.min(streak, 6) * 2, reach: 60 + Math.min(streak, 6) * 6 });
+      return 300; // Time to enjoy the tick before the card leaves
     }
 
     function escapeHtml(value) {
@@ -2668,6 +2855,7 @@
       animateBoard(before, sameBoard);
       shownBoardId = board.id;
       dropPoint = null;
+      launch = null;
       if (activeCardRef) {
         if (findActiveCard()) fillCardModal();
         else {
@@ -2773,7 +2961,7 @@
     function readDraft(draft) {
       let { cleanTitle, dueISO, matchText } = parseNaturalLanguageDate(draft.text);
       if (matchText && matchText === draft.ignoredDate) [cleanTitle, dueISO] = [draft.text.trim(), null];
-      if (draft.recurring && !dueISO) {
+      if (draft.repeat && !dueISO) {
         // Repeat from now at the next full hour.
         const nextHour = new Date(Date.now() + 3600000);
         nextHour.setMinutes(0, 0, 0);
@@ -2788,7 +2976,7 @@
       form.innerHTML = `
         <div class="add-card-input">
           <textarea placeholder="Enter card title (e.g. 'catchup db lec 26/10 16:10' or 'wash hair tomorrow')..."></textarea>
-          <button type="button" class="recur-toggle" title="Repeat weekly (uses the date in the title)" aria-label="Repeat weekly" aria-pressed="false">
+          <button type="button" class="recur-toggle" >
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>
           </button>
         </div>
@@ -2806,27 +2994,33 @@
       const submitBtn = form.querySelector(".submit-btn");
       let submitting = false;
       // The draft outlives re-renders, so an update from another device never eats typing.
-      if (cardDraft?.listId !== listId) cardDraft = { boardId: getActiveBoard().id, listId, text: "", recurring: false, ignoredDate: "", image: null, start: 0, end: 0 };
+      if (cardDraft?.listId !== listId) cardDraft = { boardId: getActiveBoard().id, listId, text: "", repeat: "", ignoredDate: "", image: null, start: 0, end: 0 };
       const draft = cardDraft;
       textarea.value = draft.text;
       const rememberCursor = () => { draft.start = textarea.selectionStart; draft.end = textarea.selectionEnd; };
       textarea.addEventListener("input", () => { draft.text = textarea.value; rememberCursor(); showDate(); });
       textarea.addEventListener("keyup", rememberCursor);
       textarea.addEventListener("click", rememberCursor);
-      recurToggle.classList.toggle("active", draft.recurring);
-      recurToggle.setAttribute("aria-pressed", String(draft.recurring));
+      const showRepeat = () => {
+        const label = { "": "Repeat: off", week: "Repeat: weekly", month: "Repeat: monthly" }[draft.repeat];
+        recurToggle.classList.toggle("active", Boolean(draft.repeat));
+        recurToggle.title = `${label} (click to change)`;
+        recurToggle.setAttribute("aria-label", label);
+      };
+      showRepeat();
       const dateChip = form.querySelector(".date-chip");
       const showDate = () => {
         const { dueISO } = readDraft(draft);
         dateChip.hidden = !dueISO;
         if (!dueISO) return;
-        dateChip.innerHTML = `<span>${draft.recurring ? "Weekly from " : ""}${escapeHtml(describeDue(dueISO))}</span><span aria-hidden="true">✕</span>`;
+        dateChip.innerHTML = `<span>${{ "": "", week: "Weekly from ", month: "Monthly from " }[draft.repeat]}${escapeHtml(describeDue(dueISO))}</span><span aria-hidden="true">✕</span>`;
         dateChip.setAttribute("aria-label", `Remove date ${describeDue(dueISO)}`);
       };
       dateChip.addEventListener("click", () => {
         const { matchText } = parseNaturalLanguageDate(draft.text);
         if (matchText && matchText !== draft.ignoredDate) draft.ignoredDate = matchText;
-        else if (draft.recurring) recurToggle.click(); // The date came from the repeat button
+        else draft.repeat = ""; // The date came from the repeat button
+        showRepeat();
         showDate();
         textarea.focus();
       });
@@ -2853,9 +3047,8 @@
       });
 
       recurToggle.addEventListener("click", () => {
-        draft.recurring = !draft.recurring;
-        recurToggle.classList.toggle("active", draft.recurring);
-        recurToggle.setAttribute("aria-pressed", String(draft.recurring));
+        draft.repeat = { "": "week", week: "month", month: "" }[draft.repeat];
+        showRepeat();
         showDate();
         textarea.focus();
       });
@@ -2891,7 +3084,7 @@
 
         const { cleanTitle, dueISO } = readDraft(draft);
         const detectedUrls = extractUrls(raw);
-        const recurrence = draft.recurring ? { ...recurrenceFromDue(dueISO), listId } : null;
+        const recurrence = draft.repeat ? { ...recurrenceFromDue(dueISO, draft.repeat === "month" ? { every: "month" } : {}), listId } : null;
 
         const newCard = {
           id: newId("card"),
@@ -2914,6 +3107,8 @@
         }
 
         cardDraft = null;
+        launch = { id: newCard.id, rect: textarea.getBoundingClientRect() };
+        playSound("add");
         await saveState();
         renderBoard();
         runDueMomentAutomations();
@@ -2952,10 +3147,16 @@
         doneList.cards.unshift(card);
       }
 
+      const editable = canEdit(board);
+      const cleared = card.completed && sourceList.name.toLowerCase() === "due today" && !sourceList.cards.length;
+      let pause = 0;
+      if (editable && card.completed) pause = celebrate(cardId, { toggle: event.currentTarget || event.target.closest?.(".card")?.querySelector(".complete-toggle"), cleared });
+      else if (editable) playSound("undo");
       await saveState();
+      if (pause) await new Promise((resolve) => setTimeout(resolve, pause));
       renderBoard();
       if (card.completed && canEdit(board)) {
-        showToast(`Completed "${card.title || "image"}"`, { undo: () => {
+        showToast(`${cleared ? "Today is clear! " : ""}Completed "${card.title || "image"}"`, { undo: () => {
           const current = board.lists.flatMap((list) => list.cards).find((item) => item.id === cardId);
           if (current) restoreCard(board.id, listId, idx, { ...current, completed: before.completed });
         } });
@@ -2991,6 +3192,7 @@
 
       targetList.cards.splice(insertIndex, 0, movedCard);
       dropPoint = { id: movedCard.id, x: event.clientX, y: event.clientY };
+      playSound("land");
       draggedCardRef = null;
       sortListByDueAscending(targetList);
       await saveState();
@@ -3152,7 +3354,7 @@
       if (!ctx) return;
       ctx.card.due = val || null;
       document.getElementById("modal-due").value = val || "";
-      // Keep a weekly card's schedule in sync with its due date; clearing the date stops repeating.
+      // Keep a repeating card's schedule in sync with its due date; clearing the date stops repeating.
       if (ctx.card.recurrence) {
         if (val) ctx.card.recurrence = recurrenceFromDue(val, ctx.card.recurrence);
         else delete ctx.card.recurrence;
@@ -3173,23 +3375,23 @@
       if (!target || !card) return;
       if (card.recurrence) {
         target.innerHTML = `<span class="recur-badge">${escapeHtml(describeRecurrence(card.recurrence))}</span><button>Stop repeating</button>`;
-        target.querySelector("button").addEventListener("click", () => setModalRecurring(false));
+        target.querySelector("button").addEventListener("click", () => setModalRecurring(""));
       } else if (card.due) {
-        target.innerHTML = `<button>Repeat weekly</button>`;
-        target.querySelector("button").addEventListener("click", () => setModalRecurring(true));
+        target.innerHTML = "<button>Repeat weekly</button><button>Repeat monthly</button>";
+        ["week", "month"].forEach((every, index) => target.children[index].addEventListener("click", () => setModalRecurring(every)));
       } else {
         target.innerHTML = "";
       }
     }
 
-    async function setModalRecurring(enabled) {
+    async function setModalRecurring(every) {
       const ctx = findActiveCard();
       if (!ctx) return;
-      if (enabled && ctx.card.due) {
+      if (every && ctx.card.due) {
         const homeList = ctx.list.name.toLowerCase() === "due today"
           ? ctx.board.lists.find((l) => l.id === ctx.card._previousListId) || ctx.list
           : ctx.list;
-        ctx.card.recurrence = { ...recurrenceFromDue(ctx.card.due), listId: homeList.id };
+        ctx.card.recurrence = { ...recurrenceFromDue(ctx.card.due, every === "month" ? { every } : {}), listId: homeList.id };
       } else {
         delete ctx.card.recurrence;
       }
@@ -3284,6 +3486,7 @@
       const ctx = findActiveCard();
       if (!ctx) return;
       ctx.card.checklist[idx].done = !ctx.card.checklist[idx].done;
+      if (canEdit(ctx.board) && ctx.card.checklist[idx].done) playSound(ctx.card.checklist.every((item) => item.done) ? "complete" : "check");
       await saveState();
       renderModalLinksAndChecklist();
       renderBoard();
@@ -3305,6 +3508,7 @@
       const index = list.cards.indexOf(card);
       const removed = clone(card);
       list.cards.splice(index, 1);
+      playSound("remove");
       closeModal();
       await saveState();
       renderBoard();

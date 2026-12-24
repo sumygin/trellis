@@ -37,7 +37,7 @@ test("phone: board picker and account stay visible, the rest is in one menu", as
   assert.equal(await page.locator(".wide-only:visible").count(), 0);
   assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), "page does not scroll sideways");
   await page.click("#menu-button");
-  assert.deepEqual(await page.locator("#menu button:visible").allTextContents(), ["New board", "Invite people", "Copy board as text", "Upload background", "Clear background", "Delete board"]);
+  assert.deepEqual(await page.locator("#menu button:visible").allTextContents(), ["New board", "Invite people", "Copy board as text", "Upload background", "Clear background", "Sounds: on", "Delete board"]);
   await shot(page, "phone-menu");
   await page.click("#board-canvas", { position: { x: 5, y: 500 } });
   assert.equal(await page.locator("#menu.open").count(), 0);
@@ -85,14 +85,19 @@ test("animations finish cleanly and leave nothing behind", async () => {
   await saved(page);
   await page.waitForTimeout(500);
   await page.locator(".card:has-text('Read chapter 4') .complete-toggle").click();
-  assert.equal(await page.locator(".card-ghost").count(), 1, "the card travels to Done");
+  assert.ok(await page.locator(".spark").count() > 10, "sparks fly at once");
+  await page.waitForTimeout(120);
+  await shot(page, "desktop-celebrate");
+  await page.waitForSelector(".card-ghost"); // The card travels to Done
   await page.waitForTimeout(150);
   await shot(page, "desktop-complete-midway");
   await addCard(page, "Waiting", "while moving");
   await openCard(page, "Reply from the landlord");
   await page.click(".danger-btn:text-is('Delete Card')");
   await page.waitForTimeout(900);
-  assert.equal(await page.locator(".card-ghost").count(), 0);
+  await page.waitForTimeout(700);
+  assert.equal(await page.locator(".card-ghost, .spark, .celebrating").count(), 0);
+  assert.equal(await page.evaluate(() => flights.size + completing.size), 0);
   assert.equal(await page.locator(".card").evaluateAll((cards) => cards.filter((element) => getComputedStyle(element).opacity !== "1").length), 0);
   await saved(page);
   const now = await server.titles();
@@ -100,10 +105,71 @@ test("animations finish cleanly and leave nothing behind", async () => {
   assert.equal(now.Done[0], "Read chapter 4");
 });
 
+test("a redraw in mid-air never duplicates or loses a card", async () => {
+  const page = await browser.device(server, { user: users.owner, reducedMotion: "no-preference" });
+  pages.push(page);
+  await saved(page);
+  await addCard(page, "To Do", "fresh");
+  await shot(page, "desktop-add-midway");
+  await page.locator(".card:has-text('Water plants') .complete-toggle").click();
+  await page.locator(".card:has-text('Read chapter 4') .complete-toggle").click();
+  for (let i = 0; i < 12; i++) {
+    await page.evaluate(() => renderBoard());
+    const ids = await page.locator(".card-ghost").evaluateAll((ghosts) => ghosts.map((ghost) => ghost.dataset.cardId));
+    assert.equal(new Set(ids).size, ids.length);
+    await page.waitForTimeout(40);
+  }
+  await page.waitForTimeout(1800);
+  assert.equal(await page.locator(".card-ghost, .spark").count(), 0);
+  assert.deepEqual((await titles(page)).Done, ["Read chapter 4", "Water plants", "Buy milk"]);
+  assert.equal(await page.locator(".card").evaluateAll((cards) => cards.filter((element) => getComputedStyle(element).opacity !== "1").length), 0);
+});
+
+test("sounds: rising when completing in a row, a finale for a clear day, and an off switch", async () => {
+  const page = await device();
+  await page.evaluate(() => { window.played = []; const real = playSound; window.playSound = (name, step) => { if (soundOn) window.played.push(step ? `${name}${step}` : name); real(name, step); }; });
+  const played = () => page.evaluate(() => window.played.splice(0));
+  for (const title of ["Pay the electricity bill", "Water plants", "Gym"]) await page.locator(`.card:has-text('${title}') .complete-toggle`).click();
+  assert.deepEqual(await played(), ["complete", "complete1", "clear2"]);
+  assert.ok(await page.locator(".toast:has-text('Today is clear!')").isVisible());
+  await addCard(page, "Waiting", "new");
+  assert.deepEqual(await played(), ["add"]);
+  // Changes from other people or Claude are silent.
+  await page.evaluate(() => refreshBoards());
+  assert.deepEqual(await played(), []);
+  await page.click("#menu-button");
+  await page.click("#sound-toggle");
+  assert.equal(await page.textContent("#sound-toggle"), "Sounds: off");
+  await page.locator(".card:has-text('Read chapter 4') .complete-toggle").click();
+  assert.deepEqual(await played(), []);
+  await page.reload();
+  await page.waitForFunction(() => ready);
+  assert.equal(await page.textContent("#sound-toggle"), "Sounds: off");
+});
+
+test("every sound is audible, short and never distorts", async () => {
+  const page = await device();
+  const levels = await page.evaluate(async () => {
+    const result = {};
+    for (const [name, step] of [["add", 0], ["land", 0], ["complete", 0], ["complete", 7], ["clear", 0], ["check", 0], ["undo", 0], ["remove", 0]]) {
+      const context = new OfflineAudioContext(1, 44100 * 3, 44100);
+      renderSound(context, context.destination, name, step);
+      const samples = (await context.startRendering()).getChannelData(0);
+      const loud = samples.findLastIndex((value) => Math.abs(value) > 0.002);
+      result[name + step] = { peak: samples.reduce((max, value) => Math.max(max, Math.abs(value)), 0), seconds: loud / 44100 };
+    }
+    return result;
+  });
+  for (const [name, { peak, seconds }] of Object.entries(levels)) {
+    assert.ok(peak > 0.05 && peak < 0.95, `${name} peak ${peak}`);
+    assert.ok(seconds < 2.2, `${name} lasts ${seconds}`);
+  }
+});
+
 test("reduced motion switches animations off", async () => {
   const page = await device();
   await page.locator(".card:has-text('Read chapter 4') .complete-toggle").click();
-  assert.equal(await page.locator(".card-ghost").count(), 0);
+  assert.equal(await page.locator(".card-ghost, .spark").count(), 0);
 });
 
 test("dragging: an update from another device waits until the card is dropped", async () => {

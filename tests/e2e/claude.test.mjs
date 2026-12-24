@@ -57,10 +57,13 @@ test("Claude adds, edits, moves and completes cards, and the open page shows the
 
   const { added } = await use("add_cards", { board: "shared", cards: [
     { title: "Book dentist", due: "2027-01-05T09:30", description: "Ask about Friday", checklist: ["Call", "Confirm"] },
-    { title: "Yoga", due: "2027-01-03T18:00", repeat_weekly: true },
-    { title: "Chase landlord", list: "waiting" }
+    { title: "Yoga", due: "2027-01-03T18:00", repeat: "weekly" },
+    { title: "Chase landlord", list: "waiting" },
+    { title: "Rent", list: "waiting", due: "2027-01-31T09:00", repeat: "monthly" }
   ] });
-  assert.deepEqual(added.map((item) => item.list), ["To Do", "To Do", "Waiting"]);
+  assert.deepEqual(added.map((item) => item.list), ["To Do", "To Do", "Waiting", "Waiting"]);
+  const rent = (await stored("Rent")).recurrence;
+  assert.deepEqual([rent.every, rent.day, rent.time, rent.listId], ["month", 31, "09:00", "w"]);
   assert.deepEqual((await server.titles())["To Do"], ["Yoga", "Book dentist", "late", "undated"]);
   const { recurrence } = await stored("Yoga");
   assert.deepEqual([recurrence.weekday, recurrence.time, recurrence.listId, recurrence.spawned], [0, "18:00", "t", false]);
@@ -77,7 +80,7 @@ test("Claude adds, edits, moves and completes cards, and the open page shows the
   await use("complete_card", { board: BOARD, card_id: "late" });
   await use("complete_card", { board: BOARD, card_id: "late" });
   await page.evaluate(() => refreshBoards());
-  assert.deepEqual(await titles(page), { "DUE TODAY": [], "To Do": ["Yoga", "Book the dentist"], Waiting: ["Chase landlord", "undated"], Done: ["late"] });
+  assert.deepEqual(await titles(page), { "DUE TODAY": [], "To Do": ["Yoga", "Book the dentist"], Waiting: ["Rent", "Chase landlord", "undated"], Done: ["late"] });
   assert.deepEqual(page.errors, []);
 
   const again = await use("get_board", { board: BOARD });
@@ -129,7 +132,8 @@ test("mistakes are explained and change nothing", async () => {
   assert.match(await add({ title: "x", due: "2026-02-31T10:00" }), /not a valid due date/);
   assert.match(await add({ title: "x", due: "2026-12-24T10:00Z" }), /not a valid due date/);
   assert.match(await add({ title: "x", list: "Nope" }), /Lists on this board: DUE TODAY, To Do/);
-  assert.match(await add({ title: "x", repeat_weekly: true }), /needs a due date/);
+  assert.match(await add({ title: "x", repeat: "weekly" }), /needs a due date/);
+  assert.match(await add({ title: "x", due: "2027-01-01", repeat: "daily" }), /one of: weekly, monthly/);
   assert.match(await add({ title: "  " }), /needs a title/);
   assert.match(await add({ title: "x".repeat(501) }), /longer than 500/);
   assert.match(await add({ title: 5 }), /must be of type string/);
