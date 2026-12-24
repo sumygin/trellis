@@ -464,6 +464,21 @@
 
     .add-card-input { position: relative; }
 
+    .date-chip {
+      align-self: flex-start;
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 4px 9px;
+      border-radius: 999px;
+      font-size: 12px;
+      color: #cfe3ff;
+      background: rgba(87, 157, 255, 0.16);
+      border-color: rgba(87, 157, 255, 0.3);
+    }
+
+    .date-chip[hidden] { display: none; }
+
     .paste-preview {
       max-width: 100%;
       max-height: 135px;
@@ -794,10 +809,11 @@
   <div class="modal-backdrop" id="card-modal" onclick="if(event.target===this) closeModal()">
     <div class="modal">
       <div class="modal-header">
-        <input type="text" id="modal-title" onchange="saveModalTitle()" />
+        <input type="text" id="modal-title" oninput="suggestTitleDate()" onchange="saveModalTitle()" />
         <button onclick="closeModal()">✕</button>
       </div>
 
+      <button class="date-chip" id="modal-title-date" hidden></button>
       <div class="modal-section" id="modal-image" hidden></div>
 
       <div class="modal-section">
@@ -811,7 +827,7 @@
 
       <div class="modal-section">
         <label>Description (supports clickable links)</label>
-        <textarea id="modal-desc" rows="4" placeholder="Add a more detailed description..." onchange="saveModalDesc()"></textarea>
+        <textarea id="modal-desc" rows="4" placeholder="Add a more detailed description..." oninput="saveDescriptionSoon()" onchange="saveModalDesc()"></textarea>
         <div id="modal-desc-links" style="font-size:12.5px; color:var(--text-muted);"></div>
       </div>
 
@@ -874,10 +890,11 @@
       <div class="modal-section">
         <label>Invite a member</label>
         <input id="invite-email" type="email" placeholder="member@example.com">
-        <select id="invite-role"><option value="editor">Editor — can edit cards</option><option value="commenter">Commenter — can add notes</option><option value="viewer">Viewer — read only</option></select>
+        <select id="invite-role"><option value="editor">Editor — can edit cards</option><option value="viewer">Viewer — read only</option></select>
         <button onclick="sendInvite()">Send invitation</button>
         <span class="status-text" id="invite-status"></span>
       </div>
+      <div class="modal-section"><label>Members</label><div id="board-members"></div></div>
       <div class="modal-section"><label>Pending invitations</label><div id="pending-invites"></div></div>
     </div>
   </div>
@@ -937,190 +954,161 @@
     }
 
     // --- 1. NATURAL LANGUAGE DATE & TIME PARSER ---
-    function parseNaturalLanguageDate(rawTitle) {
-      let text = rawTitle;
-      const now = new Date();
-      let matchedDate = null;
-      let matchedTokens = [];
+    // <dates>
+    const MONTH_NAMES = ["january", "february", "march", "april", "may", "june", "july", "august", "september", "october", "november", "december"];
+    const DAY_NAMES = ["sunday", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday"];
+    const MONTH_PATTERN = "jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|sept?(?:ember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?";
+    const DAY_PATTERN = "mon(?:day)?|tue(?:s|sday)?|wed(?:nesday)?|thu(?:r|rs|rsday)?|fri(?:day)?|sat(?:urday)?|sun(?:day)?";
+    const indexByPrefix = (names, word) => names.findIndex((name) => name.startsWith(word.toLowerCase().slice(0, 3)));
 
-      // Step A: Parse optional explicit time (e.g., "16:10", "7:30", "3pm", "7am", "7:30pm")
-      let hours = 0, minutes = 0;
-      const timeRegex = /\b(?:at\s+)?(\d{1,2})(?::(\d{2}))?\s*(am|pm)?\b/gi;
-      let timeMatch;
-      while ((timeMatch = timeRegex.exec(text)) !== null) {
-        const fullToken = timeMatch[0];
-        const hRaw = parseInt(timeMatch[1], 10);
-        const mRaw = timeMatch[2] !== undefined ? parseInt(timeMatch[2], 10) : null;
-        const mer = timeMatch[3] ? timeMatch[3].toLowerCase() : null;
+    function formatLocalDue(date) {
+      const pad = (n) => String(n).padStart(2, "0");
+      return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}`;
+    }
 
-        // Only treat as time if it has :mm OR am/pm
-        if (mRaw !== null || mer !== null) {
-          if (hRaw >= 0 && hRaw <= 23 && (mRaw === null || (mRaw >= 0 && mRaw <= 59))) {
-            hours = hRaw;
-            minutes = mRaw || 0;
-            if (mer === "pm" && hours < 12) hours += 12;
-            if (mer === "am" && hours === 12) hours = 0;
-            matchedTokens.push(fullToken);
-            break;
-          }
-        }
+    // Finds a date and time in a card title. `matchText` is the wording that was understood
+    // as a date, so the caller can show it and let the person turn it off.
+    function parseNaturalLanguageDate(rawTitle, now = new Date()) {
+      const TIME = "\u0001"; // Stands in for the time, so "sat 5pm" still counts as "sat" at an end.
+      const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+      const inDays = (days) => new Date(today.getFullYear(), today.getMonth(), today.getDate() + days);
+      const ranges = [];
+
+      // Links often contain numbers that look like dates.
+      let text = rawTitle.replace(/https?:\/\/\S+/gi, (url) => "\u0000".repeat(url.length));
+
+      // Step A: a time such as "16:10", "7:30pm" or "at 3pm"
+      let time = null;
+      const timeMatch = /(?<![\d:.\/])(?:\b(?:at|by)\s+)?(?:\b(0?[1-9]|1[0-2])(?::([0-5]\d))?\s*(am|pm)|\b([01]?\d|2[0-3]):([0-5]\d))\b(?![:\/]\d)/i.exec(text);
+      if (timeMatch) {
+        const [match, hour12, minute12, meridiem, hour24, minute24] = timeMatch;
+        time = meridiem
+          ? { hours: (Number(hour12) % 12) + (meridiem.toLowerCase() === "pm" ? 12 : 0), minutes: Number(minute12 || 0) }
+          : { hours: Number(hour24), minutes: Number(minute24) };
+        ranges.push([timeMatch.index, timeMatch.index + match.length]);
+        text = text.slice(0, timeMatch.index) + TIME.repeat(match.length) + text.slice(timeMatch.index + match.length);
       }
 
-      const monthNames = {
-        jan: 0, january: 0, feb: 1, february: 1, mar: 2, march: 2,
-        apr: 3, april: 3, may: 4, jun: 5, june: 5, jul: 6, july: 6,
-        aug: 7, august: 7, sep: 8, sept: 8, september: 8,
-        oct: 9, october: 9, nov: 10, november: 10, dec: 11, december: 11
-      };
-
-      const dayNames = {
-        sun: 0, sunday: 0, mon: 1, monday: 1, tue: 2, tues: 2, tuesday: 2,
-        wed: 3, wednesday: 3, thu: 4, thur: 4, thurs: 4, thursday: 4,
-        fri: 5, friday: 5, sat: 6, saturday: 6
-      };
-
-      // Step B: Date patterns (ordered from specific to general)
-      const patterns = [
-        // 1. "today" / "tomorrow"
-        {
-          regex: /\b(today|tomorrow|tmr)\b/i,
-          handler: (m) => {
-            const d = new Date(now.getFullYear(), now.getMonth(), now.getDate());
-            if (m[1].toLowerCase() === "tomorrow") d.setDate(d.getDate() + 1);
-            return d;
-          }
-        },
-        // 2. "next week" -> Monday (first day) of next week
-        {
-          regex: /\bnext\s+week\b/i,
-          handler: () => {
-            const d = new Date(now.getFullYear(), now.getMonth(), now.getDate());
-            const day = d.getDay(); // 0=Sun, 1=Mon...
-            const diffToNextMon = ((8 - (day === 0 ? 7 : day)) % 7) || 7;
-            d.setDate(d.getDate() + diffToNextMon);
-            return d;
-          }
-        },
-        // 3. "next month" -> 1st of next month
-        {
-          regex: /\bnext\s+month\b/i,
-          handler: () => new Date(now.getFullYear(), now.getMonth() + 1, 1)
-        },
-        // 4. DD/MM or DD/MM/YYYY (e.g. 26/10 or 26/10/2026)
-        {
-          regex: /\b(\d{1,2})\/(\d{1,2})(?:\/(\d{2,4}))?\b/,
-          handler: (m) => {
-            const day = parseInt(m[1], 10);
-            const month = parseInt(m[2], 10) - 1;
-            let year = m[3] ? parseInt(m[3], 10) : now.getFullYear();
-            if (year < 100) year += 2000;
-            if (month < 0 || month > 11 || day < 1 || day > 31) return null;
-            const candidate = new Date(year, month, day);
-            if (!m[3] && candidate < new Date(now.getFullYear(), now.getMonth(), now.getDate())) {
-              candidate.setFullYear(year + 1);
-            }
-            return candidate;
-          }
-        },
-        // 5. "25 Oct" or "Oct 25"
-        {
-          regex: /\b(?:(\d{1,2})\s+(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t|tember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)|(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t|tember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\s+(\d{1,2}))\b/i,
-          handler: (m) => {
-            const day = parseInt(m[1] || m[4], 10);
-            const mName = (m[2] || m[3]).toLowerCase();
-            const month = monthNames[mName];
-            let year = now.getFullYear();
-            const candidate = new Date(year, month, day);
-            if (candidate < new Date(now.getFullYear(), now.getMonth(), now.getDate())) {
-              candidate.setFullYear(year + 1);
-            }
-            return candidate;
-          }
-        },
-        // 6. Standalone Month name (e.g. "november", "october") -> defaults to 1st of that month
-        {
-          regex: /\b(january|february|march|april|may|june|july|august|september|october|november|december|jan|feb|mar|apr|jun|jul|aug|sep|sept|oct|nov|dec)\b/i,
-          handler: (m) => {
-            const month = monthNames[m[1].toLowerCase()];
-            let year = now.getFullYear();
-            let candidate = new Date(year, month, 1);
-            if (candidate < new Date(now.getFullYear(), now.getMonth(), now.getDate())) {
-              candidate = new Date(year + 1, month, 1);
-            }
-            return candidate;
-          }
-        },
-        // 7. Day of week (e.g., "mon", "tue", "wed", "friday")
-        {
-          regex: /\b(?:next\s+|on\s+)?(mon(?:day)?|tue(?:s|sday)?|wed(?:nesday)?|thu(?:r|rs|rsday)?|fri(?:day)?|sat(?:urday)?|sun(?:day)?)\b/i,
-          handler: (m) => {
-            const targetDay = dayNames[m[1].toLowerCase()];
-            const d = new Date(now.getFullYear(), now.getMonth(), now.getDate());
-            let diff = (targetDay - d.getDay() + 7) % 7;
-            if (diff === 0) diff = 7;
-            d.setDate(d.getDate() + diff);
-            return d;
-          }
+      // The first day that exists and has not passed, or null for dates like 31 February.
+      const nextDate = (day, month, year) => {
+        const exists = (y) => { const d = new Date(y, month, day); return d.getMonth() === month && d.getDate() === day ? d : null; };
+        if (year) return exists(Number(year) < 100 ? 2000 + Number(year) : Number(year));
+        for (let y = now.getFullYear(); y <= now.getFullYear() + 8; y++) {
+          const date = exists(y);
+          if (date && date >= today) return date;
         }
+        return null;
+      };
+      const atEdge = ({ before, after }) => (/^\s*(?:$|\u0001|[,.;:!?)])/.test(after) || /\u0001\s*$/.test(before)) && !/\b(?:the|a|an|my|your|our|his|her|she|he|we|i)\s+$/i.test(before);
+      const isQuantity = ({ after }) => /^\s*(?:miles?|km|people|persons?|steps?|times|mins?|minutes?|hours?|hrs?|laps|days?|weeks?|pages?|cups?)\b/i.test(after);
+
+      // Step B: a day. Ordered from specific to general; each handler may refuse a match.
+      const patterns = [
+        [/\b(today|tomorrow|tmrw?)\b(?!['’]s)/gi, ([, word]) => inDays(word.toLowerCase() === "today" ? 0 : 1)],
+        [/\bnext\s+week\b(?!['’]s)/gi, () => inDays(((8 - today.getDay()) % 7) || 7)],
+        [/\bnext\s+month\b(?!['’]s)/gi, () => new Date(today.getFullYear(), today.getMonth() + 1, 1)],
+        [/(?<![\d\/.])(?:\b(on|by|due)\s+)?\b(\d{1,2})\/(\d{1,2})(?:\/(\d{4}|\d{2}))?\b(?![\/\d]|\.\d)/gi, ([, prefix, day, month, year], around) => {
+          if (!year && !prefix) {
+            if (`${day}/${month}` === "24/7" || /^\s+of\b/i.test(around.after) || isQuantity(around)) return null;
+            if (/\b(?:pages?|parts?|chapters?|ch|steps?|episodes?|ep|section|question|q|half)\s+$/i.test(around.before)) return null;
+            // 1/2, 2/3 or 3/4 in the middle of a sentence is usually a fraction.
+            if (Number(day) < Number(month) && Number(month) <= 8 && !atEdge(around)) return null;
+          }
+          return nextDate(Number(day), Number(month) - 1, year);
+        }],
+        [new RegExp(`\\b(?:(?:on|by|due)\\s+)?(\\d{1,2})(?:st|nd|rd|th)?\\s+(?:of\\s+)?(${MONTH_PATTERN})\\b(?:,?\\s+(20\\d\\d)\\b)?`, "gi"), ([, day, month, year]) => nextDate(Number(day), indexByPrefix(MONTH_NAMES, month), year)],
+        [new RegExp(`\\b(?:(?:on|by|due)\\s+)?(${MONTH_PATTERN})\\s+(\\d{1,2})(?:st|nd|rd|th)?\\b(?![:\\/.]\\d)(?:,?\\s+(20\\d\\d)\\b)?`, "gi"), ([, month, day, year], around) => {
+          if (isQuantity(around) || (/^may$/i.test(month) && /\b(?:i|you|we|they|he|she|it|who|that|this|there)\s+$/i.test(around.before))) return null;
+          return nextDate(Number(day), indexByPrefix(MONTH_NAMES, month), year);
+        }],
+        [new RegExp(`\\b(?:(in|by|until|next|this)\\s+)?(${MONTH_PATTERN})\\b(?!['’]s)`, "gi"), ([, prefix, month], around) => {
+          const isWord = /^(?:may|mar|march)$/i.test(month); // Also ordinary words
+          if (/\d(?:st|nd|rd|th)?\s+$/i.test(around.before) || /^\s+\d/.test(around.after)) return null; // "31 feb"
+          if (isWord ? !/^(?:in|by|next)$/i.test(prefix || "") : !prefix && !atEdge(around)) return null;
+          return nextDate(1, indexByPrefix(MONTH_NAMES, month));
+        }],
+        [new RegExp(`\\b(?:(next|this|on|by|due)\\s+)?(${DAY_PATTERN})\\b(?!['’]s)`, "gi"), ([, prefix, word], around) => {
+          if (/^(?:sat|sun)$/i.test(word) && !prefix && !atEdge(around)) return null; // "sat nav", "sun cream"
+          const day = indexByPrefix(DAY_NAMES, word);
+          if (/^next$/i.test(prefix || "")) return inDays((((8 - today.getDay()) % 7) || 7) + ((day + 6) % 7)); // Weeks start on Monday
+          const days = (day - today.getDay() + 7) % 7;
+          return inDays(days || (/^this$/i.test(prefix || "") ? 0 : 7));
+        }]
       ];
 
-      for (const p of patterns) {
-        const match = text.match(p.regex);
-        if (match) {
-          const d = p.handler(match);
-          if (d) {
-            matchedDate = d;
-            matchedTokens.push(match[0]);
-            break;
+      let date = null;
+      search: for (const [regex, handler] of patterns) {
+        for (const match of text.matchAll(regex)) {
+          const end = match.index + match[0].length;
+          date = handler(match, { before: text.slice(0, match.index), after: text.slice(end) });
+          if (date) {
+            ranges.push([match.index, end]);
+            break search;
           }
         }
       }
 
-      if (!matchedDate) return { cleanTitle: rawTitle.trim(), dueISO: null };
-
-      matchedDate.setHours(hours, minutes, 0, 0);
-
-      // Remove matched date & time tokens from card title
-      let cleaned = rawTitle;
-      for (const tok of matchedTokens) {
-        cleaned = cleaned.replace(tok, "");
+      if (!date && !time) return { cleanTitle: rawTitle.trim(), dueISO: null, matchText: "" };
+      if (date) {
+        date.setHours(time?.hours || 0, time?.minutes || 0, 0, 0);
+      } else {
+        // A time alone means the next time the clock shows it.
+        date = new Date(today);
+        date.setHours(time.hours, time.minutes, 0, 0);
+        if (date <= now) {
+          date = inDays(1);
+          date.setHours(time.hours, time.minutes, 0, 0);
+        }
       }
-      cleaned = cleaned.replace(/\s{2,}/g, " ").trim();
-      if (!cleaned) cleaned = rawTitle.trim();
 
-      // Format as local YYYY-MM-DDTHH:mm
-      const pad = (n) => String(n).padStart(2, "0");
-      const dueISO = `${matchedDate.getFullYear()}-${pad(matchedDate.getMonth() + 1)}-${pad(matchedDate.getDate())}T${pad(matchedDate.getHours())}:${pad(matchedDate.getMinutes())}`;
+      ranges.sort((a, b) => a[0] - b[0]);
+      let cleaned = "";
+      let from = 0;
+      for (const [start, end] of ranges) {
+        cleaned += rawTitle.slice(from, start) + " ";
+        from = end;
+      }
+      cleaned = (cleaned + rawTitle.slice(from)).replace(/\s{2,}/g, " ").replace(/\s+([,.;!?])/g, "$1").replace(/^[\s,;-]+|[\s,;-]+$/g, "");
+      return {
+        cleanTitle: cleaned || rawTitle.trim(),
+        dueISO: formatLocalDue(date),
+        matchText: ranges.map(([start, end]) => rawTitle.slice(start, end)).join(" ")
+      };
+    }
 
-      return { cleanTitle: cleaned, dueISO };
+    // "Fri 4 Dec 2026, 09:00", or without the time for all-day dates
+    function describeDue(due) {
+      const date = new Date(due);
+      const capital = (word) => word[0].toUpperCase() + word.slice(1, 3);
+      const day = `${capital(DAY_NAMES[date.getDay()])} ${date.getDate()} ${capital(MONTH_NAMES[date.getMonth()])} ${date.getFullYear()}`;
+      return due.endsWith("T00:00") ? day : `${day}, ${due.slice(11, 16)}`;
     }
 
     // --- 2. DUE DATE PILL COLOUR LOGIC ---
-    function getDuePillInfo(card) {
+    function getDuePillInfo(card, now = new Date()) {
       if (!card.due) return null;
       const dueDate = new Date(card.due);
-      const now = new Date();
-
       const months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
       const hasNonMidnightTime = dueDate.getHours() !== 0 || dueDate.getMinutes() !== 0;
       const pad = (n) => String(n).padStart(2, "0");
 
-      // Compare calendar day difference from start of today
+      // Compare calendar days. Rounded, because days are 23 or 25 hours long when clocks change.
       const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate());
       const startOfDueDay = new Date(dueDate.getFullYear(), dueDate.getMonth(), dueDate.getDate());
-      const diffDays = (startOfDueDay - startOfToday) / (1000 * 60 * 60 * 24);
+      const diffDays = Math.round((startOfDueDay - startOfToday) / (1000 * 60 * 60 * 24));
       const weekdays = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
+      const dayAndMonth = `${dueDate.getDate()} ${months[dueDate.getMonth()]}`;
       const dateLabel = diffDays === 0
         ? "Today"
         : diffDays === -1
         ? "Yesterday"
         : diffDays < -1
-        ? "Overdue"
+        ? (card.completed ? dayAndMonth : `Overdue, ${dayAndMonth}`)
         : diffDays === 1
         ? "Tomorrow"
-        : diffDays > 0 && diffDays <= 7
+        : diffDays > 0 && diffDays < 7
         ? weekdays[dueDate.getDay()]
-        : `${dueDate.getDate()} ${months[dueDate.getMonth()]}`;
+        : dayAndMonth;
       const label = `${dateLabel}${hasNonMidnightTime ? ` ${pad(dueDate.getHours())}:${pad(dueDate.getMinutes())}` : ""}`;
 
       if (card.completed) {
@@ -1148,6 +1136,8 @@
 
       return { className: `due-pill ${tierClass}`, text: label };
     }
+
+    // </dates>
 
     // --- 3. AUTOMATIONS ENGINE ---
     // <automations>
@@ -1180,11 +1170,6 @@
 
     // --- RECURRING (WEEKLY) CARDS ---
     const WEEKDAY_NAMES = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
-
-    function formatLocalDue(date) {
-      const pad = (n) => String(n).padStart(2, "0");
-      return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}`;
-    }
 
     // First moment strictly after `after` that falls on `weekday` (0 = Sun) at `time` ("HH:MM").
     function nextWeeklyOccurrence(weekday, time, after = new Date()) {
@@ -1254,27 +1239,26 @@
       return changed;
     }
 
-    // Automation: Check if any incomplete cards have reached their due moment -> Move to top of "DUE TODAY"
+    // Automation: Move incomplete cards that are due today or overdue to "DUE TODAY", once per due date
     function applyAutomations(board, now) {
-      const endOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 23, 59, 59);
+      const tomorrow = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1);
       let changed = scheduleRecurringCards(board, now);
 
       const dueTodayList = board.lists.find((l) => l.name.toLowerCase() === "due today");
 
-      for (const list of board.lists) {
+      for (const list of [...board.lists]) {
         if (list.name.toLowerCase() === "due today" || list.name.toLowerCase() === "done") continue;
 
         for (let i = list.cards.length - 1; i >= 0; i--) {
           const card = list.cards[i];
-          if (!card.completed && card.due) {
-            const dueTime = new Date(card.due);
-            if (dueTime <= now || dueTime <= endOfToday && dueTime <= now) {
-              card._previousListId = list.id;
-              const [moved] = list.cards.splice(i, 1);
-              const target = dueTodayList || ensureListByName(board, "DUE TODAY", true);
-              target.cards.unshift(moved);
-              changed = true;
-            }
+          if (!card.completed && card.due && new Date(card.due) < tomorrow && card._movedForDue !== card.due) {
+            card._previousListId = list.id;
+            card._movedForDue = card.due; // Moved back out by hand? Then leave it there.
+            const [moved] = list.cards.splice(i, 1);
+            const target = dueTodayList || ensureListByName(board, "DUE TODAY", true);
+            target.cards.push(moved);
+            sortListByDueAscending(target);
+            changed = true;
           }
         }
       }
@@ -2165,15 +2149,45 @@
 
     async function openInviteModal() {
       if (!supabaseClient || !authUser) return alert("Sign in to invite members.");
-      const role = boardMemberships[getActiveBoard().id]?.role;
-      if (role !== "owner") return alert("Only the board owner can manage invitations.");
+      const board = getActiveBoard();
+      if (boardMemberships[board.id]?.role !== "owner") return alert("Only the board owner can manage access.");
+      document.getElementById("invite-status").textContent = "";
       document.getElementById("invite-modal").classList.add("open");
-      const { data, error } = await supabaseClient.from("board_invitations").select("id, email, role, created_at").eq("board_id", getActiveBoard().id).is("accepted_at", null);
-      if (error) {
-        document.getElementById("invite-status").textContent = error.message;
-        return;
-      }
-      document.getElementById("pending-invites").innerHTML = (data || []).map((invite) => `<div class="invite-row"><span>${escapeHtml(invite.email)}<br><small>${escapeHtml(invite.role)}</small></span></div>`).join("") || '<span class="status-text">No pending invitations.</span>';
+      await renderBoardAccess(board);
+    }
+
+    async function renderBoardAccess(board) {
+      const [members, invites] = await Promise.all([
+        supabaseClient.rpc("list_board_members", { target_board_id: board.id }),
+        supabaseClient.from("board_invitations").select("id, email, role").eq("board_id", board.id).is("accepted_at", null)
+      ]);
+      const row = (person, detail, label) => `<div class="invite-row"><span>${escapeHtml(person)}<br><small>${escapeHtml(detail)}</small></span>${label ? `<button>${label}</button>` : ""}</div>`;
+      const status = document.getElementById("invite-status");
+
+      const memberList = document.getElementById("board-members");
+      const others = (members.data || []).filter((member) => member.user_id !== authUser.id);
+      memberList.innerHTML = members.error
+        ? '<span class="status-text">The member list needs the newest database update.</span>'
+        : others.map((member) => row(member.email, member.role, member.role === "owner" ? "" : "Remove")).join("") || '<span class="status-text">Only you.</span>';
+      const removable = others.filter((member) => member.role !== "owner");
+      memberList.querySelectorAll("button").forEach((button, index) => button.addEventListener("click", async () => {
+        const member = removable[index];
+        if (!confirm(`Remove ${member.email} from "${board.name}"?`)) return;
+        const { data, error } = await supabaseClient.from("board_members").delete().eq("board_id", board.id).eq("user_id", member.user_id).select("user_id");
+        status.textContent = error ? error.message : data.length ? `Removed ${member.email}.` : "Could not remove this member.";
+        renderBoardAccess(board);
+      }));
+
+      const inviteList = document.getElementById("pending-invites");
+      inviteList.innerHTML = invites.error
+        ? `<span class="status-text">${escapeHtml(invites.error.message)}</span>`
+        : invites.data.map((invite) => row(invite.email, invite.role, "Cancel")).join("") || '<span class="status-text">No pending invitations.</span>';
+      inviteList.querySelectorAll("button").forEach((button, index) => button.addEventListener("click", async () => {
+        const invite = invites.data[index];
+        const { data, error } = await supabaseClient.from("board_invitations").delete().eq("id", invite.id).select("id");
+        status.textContent = error ? error.message : data.length ? `Cancelled the invitation for ${invite.email}.` : "Could not cancel. It may already be accepted, or the newest database update is missing.";
+        renderBoardAccess(board);
+      }));
     }
     function closeInviteModal() { document.getElementById("invite-modal").classList.remove("open"); }
     async function sendInvite() {
@@ -2183,17 +2197,38 @@
       if (!email) return;
       const { error } = await supabaseClient.from("board_invitations").insert({ board_id: board.id, email, role, invited_by: authUser.id });
       document.getElementById("invite-status").textContent = error ? error.message : "Invitation created. The member will see it after signing in.";
-      if (!error) openInviteModal();
+      if (error) return;
+      document.getElementById("invite-email").value = "";
+      renderBoardAccess(board);
     }
 
     // --- 6. RENDERING ---
-    function showToast(message, { duration = 5000 } = {}) {
+    function showToast(message, { undo, duration = undo ? 8000 : 5000 } = {}) {
       const toasts = document.getElementById("toasts");
       const toast = document.createElement("div");
       toast.className = "toast";
-      toast.textContent = message;
+      toast.innerHTML = `<span>${escapeHtml(message)}</span>`;
+      const close = () => toast.remove();
+      if (undo) {
+        const button = document.createElement("button");
+        button.textContent = "Undo";
+        button.addEventListener("click", () => { close(); undo(); });
+        toast.append(button);
+      }
       toasts.append(toast);
-      setTimeout(() => toast.remove(), duration);
+      while (toasts.children.length > 3) toasts.firstChild.remove();
+      setTimeout(close, duration);
+    }
+
+    // Puts a card back where it was. Works after a refresh too, because it looks everything up again.
+    function restoreCard(boardId, listId, index, card) {
+      const board = state.boards.find((item) => item.id === boardId);
+      if (!board) return showToast("That board is no longer available.");
+      board.lists.forEach((list) => { list.cards = list.cards.filter((item) => item.id !== card.id); });
+      const list = board.lists.find((item) => item.id === listId) || board.lists[0] || ensureListByName(board, "To Do");
+      list.cards.splice(Math.min(index, list.cards.length), 0, card);
+      saveBoard(board);
+      renderBoard();
     }
 
     function escapeHtml(value) {
@@ -2467,6 +2502,19 @@
       pending.forEach(show);
     }
 
+    // The title and date a draft would be saved with. A removed date stays in the title as text.
+    function readDraft(draft) {
+      let { cleanTitle, dueISO, matchText } = parseNaturalLanguageDate(draft.text);
+      if (matchText && matchText === draft.ignoredDate) [cleanTitle, dueISO] = [draft.text.trim(), null];
+      if (draft.recurring && !dueISO) {
+        // Repeat from now at the next full hour.
+        const nextHour = new Date(Date.now() + 3600000);
+        nextHour.setMinutes(0, 0, 0);
+        dueISO = formatLocalDue(nextHour);
+      }
+      return { cleanTitle, dueISO };
+    }
+
     function showAddCardForm(listId, btnEl) {
       const form = document.createElement("div");
       form.className = "add-card-form";
@@ -2477,6 +2525,7 @@
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>
           </button>
         </div>
+        <button type="button" class="date-chip" title="Remove this date" hidden></button>
         <img class="paste-preview" alt="Pasted image" hidden>
         <div class="row">
           <button class="submit-btn">Add card</button>
@@ -2490,15 +2539,31 @@
       const submitBtn = form.querySelector(".submit-btn");
       let submitting = false;
       // The draft outlives re-renders, so an update from another device never eats typing.
-      if (cardDraft?.listId !== listId) cardDraft = { boardId: getActiveBoard().id, listId, text: "", recurring: false, image: null, start: 0, end: 0 };
+      if (cardDraft?.listId !== listId) cardDraft = { boardId: getActiveBoard().id, listId, text: "", recurring: false, ignoredDate: "", image: null, start: 0, end: 0 };
       const draft = cardDraft;
       textarea.value = draft.text;
       const rememberCursor = () => { draft.start = textarea.selectionStart; draft.end = textarea.selectionEnd; };
-      textarea.addEventListener("input", () => { draft.text = textarea.value; rememberCursor(); });
+      textarea.addEventListener("input", () => { draft.text = textarea.value; rememberCursor(); showDate(); });
       textarea.addEventListener("keyup", rememberCursor);
       textarea.addEventListener("click", rememberCursor);
       recurToggle.classList.toggle("active", draft.recurring);
       recurToggle.setAttribute("aria-pressed", String(draft.recurring));
+      const dateChip = form.querySelector(".date-chip");
+      const showDate = () => {
+        const { dueISO } = readDraft(draft);
+        dateChip.hidden = !dueISO;
+        if (!dueISO) return;
+        dateChip.innerHTML = `<span>${draft.recurring ? "Weekly from " : ""}${escapeHtml(describeDue(dueISO))}</span><span aria-hidden="true">✕</span>`;
+        dateChip.setAttribute("aria-label", `Remove date ${describeDue(dueISO)}`);
+      };
+      dateChip.addEventListener("click", () => {
+        const { matchText } = parseNaturalLanguageDate(draft.text);
+        if (matchText && matchText !== draft.ignoredDate) draft.ignoredDate = matchText;
+        else if (draft.recurring) recurToggle.click(); // The date came from the repeat button
+        showDate();
+        textarea.focus();
+      });
+      showDate();
       const showPreview = () => {
         const previewUrl = URL.createObjectURL(draft.image);
         pastePreview.onload = () => URL.revokeObjectURL(previewUrl);
@@ -2524,12 +2589,14 @@
         draft.recurring = !draft.recurring;
         recurToggle.classList.toggle("active", draft.recurring);
         recurToggle.setAttribute("aria-pressed", String(draft.recurring));
+        showDate();
         textarea.focus();
       });
 
       const submit = async () => {
         if (submitting) return;
-        const raw = textarea.value.trim();
+        draft.text = textarea.value;
+        const raw = draft.text.trim();
         if (!raw && !draft.image) return close();
 
         const boardId = getActiveBoard().id;
@@ -2555,21 +2622,9 @@
         const list = board.id === boardId && board.lists.find((l) => l.id === listId);
         if (!list) return alert("This list is no longer open, so the card was not added.");
 
-        // Automation 1: Natural language date extraction
-        const { cleanTitle, dueISO: parsedDue } = parseNaturalLanguageDate(raw);
+        const { cleanTitle, dueISO } = readDraft(draft);
         const detectedUrls = extractUrls(raw);
-
-        let dueISO = parsedDue;
-        let recurrence = null;
-        if (draft.recurring) {
-          // Repeat on the day/time typed in the title, else from now at the next full hour.
-          if (!dueISO) {
-            const nextHour = new Date(Date.now() + 3600000);
-            nextHour.setMinutes(0, 0, 0);
-            dueISO = formatLocalDue(nextHour);
-          }
-          recurrence = { ...recurrenceFromDue(dueISO), listId };
-        }
+        const recurrence = draft.recurring ? { ...recurrenceFromDue(dueISO), listId } : null;
 
         const newCard = {
           id: newId("card"),
@@ -2619,6 +2674,7 @@
       if (idx === -1) return;
 
       const card = sourceList.cards[idx];
+      const before = clone(card);
       card.completed = !card.completed;
 
       // Automation 2: When marked as complete, move the card to the top of list "Done"
@@ -2630,6 +2686,12 @@
 
       await saveState();
       renderBoard();
+      if (card.completed && canEdit(board)) {
+        showToast(`Completed "${card.title || "image"}"`, { undo: () => {
+          const current = board.lists.flatMap((list) => list.cards).find((item) => item.id === cardId);
+          if (current) restoreCard(board.id, listId, idx, { ...current, completed: before.completed });
+        } });
+      }
     }
 
     async function handleDropOnList(event, targetListId) {
@@ -2679,6 +2741,7 @@
     function openCardModal(listId, cardId) {
       activeCardRef = { listId, cardId };
       if (!findActiveCard()) return;
+      document.getElementById("modal-title-date").hidden = true;
       fillCardModal();
       document.getElementById("card-modal").classList.add("open");
     }
@@ -2751,21 +2814,28 @@
 
     async function saveModalTitle() {
       const ctx = findActiveCard();
-      if (!ctx) return;
-      const raw = document.getElementById("modal-title").value.trim();
-      if (!raw) return;
-
-      const { cleanTitle, dueISO } = parseNaturalLanguageDate(raw);
-      ctx.card.title = cleanTitle;
-      if (dueISO) {
-        ctx.card.due = dueISO;
-        document.getElementById("modal-due").value = dueISO;
-        restoreCardFromDueToday(ctx);
-        sortListByDueAscending(ctx.list);
-      }
+      const title = document.getElementById("modal-title").value.trim();
+      if (!ctx || !title) return;
+      ctx.card.title = title;
       await saveState();
       renderBoard();
       enrichCardWithLinkPreview(ctx.card);
+    }
+
+    // Typing a date into an existing title offers the exact date instead of changing it unseen.
+    function suggestTitleDate() {
+      const { cleanTitle, dueISO } = parseNaturalLanguageDate(document.getElementById("modal-title").value);
+      const button = document.getElementById("modal-title-date");
+      button.hidden = !dueISO;
+      if (!dueISO) return;
+      button.textContent = `Set due date: ${describeDue(dueISO)}`;
+      button.onclick = () => {
+        const ctx = findActiveCard();
+        if (!ctx) return;
+        button.hidden = true;
+        ctx.card.title = cleanTitle;
+        updateModalDue(dueISO);
+      };
     }
 
     async function updateModalDue(val) {
@@ -2836,9 +2906,22 @@
       ctx.list = previousList;
     }
 
+    // Saves while typing too, so closing the tab mid-sentence loses nothing.
+    let descriptionTimer = null;
+    function saveDescriptionSoon() {
+      clearTimeout(descriptionTimer);
+      descriptionTimer = setTimeout(() => {
+        const ctx = findActiveCard();
+        if (!ctx) return;
+        ctx.card.description = document.getElementById("modal-desc").value;
+        saveState();
+      }, 800);
+    }
+
     async function saveModalDesc() {
       const ctx = findActiveCard();
       if (!ctx) return;
+      clearTimeout(descriptionTimer);
       ctx.card.description = document.getElementById("modal-desc").value;
       await saveState();
       renderModalLinksAndChecklist();
@@ -2909,10 +2992,14 @@
     async function deleteActiveCard() {
       const ctx = findActiveCard();
       if (!ctx) return;
-      ctx.list.cards = ctx.list.cards.filter((c) => c.id !== ctx.card.id);
+      const { board, list, card } = ctx;
+      const index = list.cards.indexOf(card);
+      const removed = clone(card);
+      list.cards.splice(index, 1);
       closeModal();
       await saveState();
       renderBoard();
+      if (canEdit(board)) showToast(`Deleted "${removed.title || "image"}"`, { undo: () => restoreCard(board.id, list.id, index, removed) });
     }
 
     function closeModal() {
@@ -2947,11 +3034,27 @@
     }
 
     async function deleteList(listId) {
-      if (!confirm("Delete this list and its cards?")) return;
       const board = getActiveBoard();
-      board.lists = board.lists.filter((l) => l.id !== listId);
+      const index = board.lists.findIndex((l) => l.id === listId);
+      if (index === -1) return;
+      const removed = clone(board.lists[index]);
+      board.lists.splice(index, 1);
       await saveState();
       renderBoard();
+      if (!canEdit(board)) return;
+      const count = removed.cards.length;
+      showToast(`Deleted list "${removed.name}"${count ? ` and ${count} ${count === 1 ? "card" : "cards"}` : ""}`, { undo: () => {
+        const current = state.boards.find((item) => item.id === board.id);
+        if (!current) return showToast("That board is no longer available.");
+        // Skip cards that exist again, for example because another device had edited them.
+        const present = new Set(current.lists.flatMap((l) => l.cards.map((card) => card.id)));
+        const cards = removed.cards.filter((card) => !present.has(card.id));
+        const same = current.lists.find((l) => l.id === removed.id);
+        if (same) same.cards.push(...cards);
+        else current.lists.splice(Math.min(index, current.lists.length), 0, { ...removed, cards });
+        saveBoard(current);
+        renderBoard();
+      } });
     }
 
     async function createNewBoard() {
@@ -3112,7 +3215,14 @@
     }
 
     // Periodically check every 30s if any card has hit its due moment
-    setInterval(runDueMomentAutomations, 30000);
+    let shownDay = new Date().toDateString();
+    setInterval(() => {
+      runDueMomentAutomations();
+      if (shownDay !== new Date().toDateString()) {
+        shownDay = new Date().toDateString();
+        if (ready) renderBoard(); // "Tomorrow" has become "Today"
+      }
+    }, 30000);
 
     // Show the account flow immediately when Trellis was opened by Syntgrid.
     // Supabase configuration loads asynchronously, so do not wait for it before

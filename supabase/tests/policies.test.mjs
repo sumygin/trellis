@@ -51,7 +51,7 @@ async function createDatabase(kind) {
       ('${BOARD}', 'Private board', '${users.owner.id}'), ('${OTHER}', 'Outsider board', '${users.outsider.id}');
     insert into public.board_members (board_id, user_id, role) values
       ('${BOARD}', '${users.owner.id}', 'owner'), ('${BOARD}', '${users.editor.id}', 'editor'),
-      ('${BOARD}', '${users.commenter.id}', 'commenter'), ('${BOARD}', '${users.viewer.id}', 'viewer'),
+      ('${BOARD}', '${users.commenter.id}', '${kind === "original" ? "commenter" : "viewer"}'), ('${BOARD}', '${users.viewer.id}', 'viewer'),
       ('${OTHER}', '${users.outsider.id}', 'owner');
     insert into public.board_invitations (id, board_id, email, role, invited_by) values
       ('${INVITE}', '${BOARD}', '${users.invited.email}', 'editor', '${users.owner.id}');
@@ -93,6 +93,17 @@ test("the original schema really is open to the self-invite attack", async () =>
   assert.equal(await rename(db, "outsider"), 1);
   await db.exec("rollback");
   assert.equal(await (async () => { await db.exec("begin"); return readBoard(db, "invited"); })(), 0, "invited users could not read the board");
+  await db.close();
+});
+
+test("commenters and their invitations become viewers", async () => {
+  const db = await createDatabase("original");
+  await db.exec(`insert into public.board_invitations (board_id, email, role, invited_by) values ('${BOARD}', 'c@example.test', 'commenter', '${users.owner.id}')`);
+  for (const file of migrations) await db.exec(read(`../migrations/${file}`));
+  const roles = async (table) => (await db.query(`select role, count(*)::int as n from public.${table} group by role order by role`)).rows;
+  assert.deepEqual(await roles("board_members"), [{ role: "editor", n: 1 }, { role: "owner", n: 2 }, { role: "viewer", n: 2 }]);
+  assert.deepEqual(await roles("board_invitations"), [{ role: "editor", n: 1 }, { role: "viewer", n: 1 }]);
+  await assert.rejects(db.exec("update public.board_members set role = 'commenter'"), /role_check/);
   await db.close();
 });
 
@@ -199,6 +210,21 @@ for (const kind of ["schema.sql", "migrated"]) {
       const remove = async (name) => (await as(db, name, "delete from public.board_members where board_id = $1 and user_id = $2", [BOARD, users.viewer.id])).count;
       for (const name of ["editor", "commenter", "outsider"]) assert.equal(await remove(name), 0, name);
       assert.equal(await remove("owner"), 1);
+    });
+
+    test("owners list members and cancel invitations; nobody else can", async () => {
+      const members = async (name) => (await as(db, name, "select * from public.list_board_members($1)", [BOARD])).rows;
+      assert.deepEqual((await members("owner")).map((row) => row.email).sort(), ["commenter", "editor", "owner", "viewer"].map((name) => users[name].email));
+      for (const name of ["editor", "viewer", "invited", "outsider"]) assert.equal((await members(name)).length, 0, name);
+      await assert.rejects(members("anon"), denied);
+      const cancel = async (name) => (await as(db, name, "delete from public.board_invitations where id = $1", [INVITE])).count;
+      for (const name of ["editor", "viewer", "invited", "outsider", "anon"]) assert.equal(await cancel(name), 0, name);
+      assert.equal(await cancel("owner"), 1);
+      await assert.rejects(as(db, "invited", "select public.accept_board_invitation($1)", [INVITE]), /Invitation not found/);
+    });
+
+    test("an owner cannot remove themselves", async () => {
+      assert.equal((await as(db, "owner", "delete from public.board_members where board_id = $1 and user_id = $2", [BOARD, users.owner.id])).count, 0);
     });
 
     test("creating a board still works", async () => {

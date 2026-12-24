@@ -13,7 +13,7 @@ create table if not exists public.boards (
 create table if not exists public.board_members (
   board_id uuid not null references public.boards(id) on delete cascade,
   user_id uuid not null references auth.users(id) on delete cascade,
-  role text not null check (role in ('owner', 'editor', 'commenter', 'viewer')),
+  role text not null check (role in ('owner', 'editor', 'viewer')),
   created_at timestamptz not null default now(),
   primary key (board_id, user_id)
 );
@@ -22,7 +22,7 @@ create table if not exists public.board_invitations (
   id uuid primary key default gen_random_uuid(),
   board_id uuid not null references public.boards(id) on delete cascade,
   email text not null,
-  role text not null check (role in ('editor', 'commenter', 'viewer')),
+  role text not null check (role in ('editor', 'viewer')),
   invited_by uuid not null references auth.users(id) on delete cascade,
   accepted_at timestamptz,
   created_at timestamptz not null default now()
@@ -82,6 +82,7 @@ drop policy if exists "owners can update memberships" on public.board_members;
 drop policy if exists "owners can delete memberships" on public.board_members;
 drop policy if exists "owners can create invitations" on public.board_invitations;
 drop policy if exists "users can read their invitations" on public.board_invitations;
+drop policy if exists "owners can cancel invitations" on public.board_invitations;
 
 -- Qualify every column: inside a subquery an unqualified name binds to the
 -- subquery's own table first, which silently turns a check into "always true".
@@ -128,8 +129,9 @@ create policy "owners can update memberships" on public.board_members for update
 ) with check (
   public.is_board_owner(board_members.board_id)
 );
+-- Owners can remove other people, but not themselves: that would leave a board without an owner.
 create policy "owners can delete memberships" on public.board_members for delete using (
-  public.is_board_owner(board_members.board_id)
+  public.is_board_owner(board_members.board_id) and board_members.user_id <> auth.uid()
 );
 create policy "owners can create invitations" on public.board_invitations for insert with check (
   board_invitations.invited_by = auth.uid()
@@ -138,6 +140,10 @@ create policy "owners can create invitations" on public.board_invitations for in
 create policy "users can read their invitations" on public.board_invitations for select using (
   lower(board_invitations.email) = lower(auth.jwt() ->> 'email')
   or board_invitations.invited_by = auth.uid()
+  or public.is_board_owner(board_invitations.board_id)
+);
+create policy "owners can cancel invitations" on public.board_invitations for delete using (
+  public.is_board_owner(board_invitations.board_id) and board_invitations.accepted_at is null
 );
 
 -- Row policies cannot limit columns, so clients only get the columns they may change.
@@ -177,6 +183,19 @@ create policy "editors can upload card images" on storage.objects
         and m.role in ('owner', 'editor')
     )
   );
+
+-- Emails live in auth.users, which clients cannot read. Only the board's owner gets them.
+create or replace function public.list_board_members(target_board_id uuid)
+returns table (user_id uuid, email text, role text)
+language sql security definer stable set search_path = public as $$
+  select m.user_id, u.email::text, m.role
+  from public.board_members m
+  join auth.users u on u.id = m.user_id
+  where m.board_id = target_board_id and public.is_board_owner(target_board_id)
+  order by m.role = 'owner' desc, u.email;
+$$;
+revoke execute on function public.list_board_members(uuid) from public, anon;
+grant execute on function public.list_board_members(uuid) to authenticated;
 
 create or replace function public.create_board(
   board_name text,
