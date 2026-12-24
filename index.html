@@ -854,7 +854,17 @@
       <span class="status-text" id="auth-status">Use an account to sync boards across devices.</span>
       <div class="status-text"><a href="/privacy" target="_blank" rel="noopener noreferrer">Privacy Policy</a> · <a href="/terms" target="_blank" rel="noopener noreferrer">Terms of Service</a></div>
       <div id="account-invites"></div>
+      <button id="copy-device-button" onclick="closeAuthModal(); offerDeviceCopy({ asked: true })" style="display:none">Copy boards from this device</button>
       <button id="sign-out-button" class="danger-btn" onclick="signOut()" style="display:none">Sign out</button>
+    </div>
+  </div>
+
+  <div class="modal-backdrop" id="copy-modal">
+    <div class="modal auth-modal">
+      <div class="modal-header"><strong>Copy boards to your account?</strong></div>
+      <p id="copy-summary" style="font-size:13.5px; line-height:1.5;"></p>
+      <span class="status-text" id="copy-status"></span>
+      <div class="row" style="justify-content:flex-end;"><button id="copy-decline">Not now</button><button id="copy-confirm">Copy</button></div>
     </div>
   </div>
 
@@ -1915,6 +1925,73 @@
       updateAccountUi();
       updateSaveStatus();
       runDueMomentAutomations();
+      if (store.kind === "account") offerDeviceCopy();
+    }
+
+    // --- Boards made while signed out ---
+    // They stay on this device. After signing in, copying them is offered, never automatic.
+    function deviceBoardsToCopy() {
+      try {
+        const doc = readDeviceDocument();
+        const copied = doc?.copied?.[accountId] || {};
+        return (doc?.boards || []).filter((board) => board.lists.some((list) => list.cards.length) && copied[board.id] !== stableJson(boardContent(board)));
+      } catch {
+        return [];
+      }
+    }
+
+    function updateDeviceDocument(change) {
+      try {
+        const doc = readDeviceDocument();
+        if (!doc) return;
+        change(doc);
+        localStorage.setItem(DEVICE_KEY, JSON.stringify(doc));
+      } catch (error) {
+        console.warn("Could not update the boards on this device.", error);
+      }
+    }
+
+    function offerDeviceCopy({ asked = false } = {}) {
+      const boards = deviceBoardsToCopy();
+      const signature = stableJson(boards);
+      if (!boards.length || (!asked && readDeviceDocument().declined?.[accountId] === signature)) return;
+      const count = boards.reduce((sum, board) => sum + board.lists.reduce((n, list) => n + list.cards.length, 0), 0);
+      document.getElementById("copy-summary").textContent =
+        `You have ${count} ${count === 1 ? "card" : "cards"} on this device from before you signed in: ${boards.map((board) => `"${board.name}"`).join(", ")}. Copy to your account? The originals stay on this device.`;
+      const status = document.getElementById("copy-status");
+      status.textContent = "";
+      const modal = document.getElementById("copy-modal");
+      const button = document.getElementById("copy-confirm");
+      button.disabled = false;
+      button.onclick = async () => {
+        button.disabled = true;
+        status.textContent = "Copying";
+        try {
+          let last = null;
+          for (const board of boards) {
+            const content = boardContent(board);
+            last = adoptBoard(await store.create({ ...content, name: `${content.name} (from this device)` }));
+            // Marked one by one, so trying again after a failure copies nothing twice.
+            updateDeviceDocument((doc) => {
+              doc.copied = { ...doc.copied, [accountId]: { ...doc.copied?.[accountId], [board.id]: stableJson(content) } };
+            });
+          }
+          state.activeBoardId = last.id;
+          rememberActiveBoard(last.id);
+          modal.classList.remove("open");
+          renderBoard();
+          showToast("Copied to your account.");
+        } catch (error) {
+          status.textContent = `Could not copy everything: ${error.message}. Try again.`;
+          button.onclick = () => offerDeviceCopy({ asked: true });
+          button.disabled = false;
+        }
+      };
+      document.getElementById("copy-decline").onclick = () => {
+        updateDeviceDocument((doc) => { doc.declined = { ...doc.declined, [accountId]: signature }; });
+        modal.classList.remove("open");
+      };
+      modal.classList.add("open");
     }
 
     function subscribeToBoards() {
@@ -2024,7 +2101,7 @@
         loginFields.style.display = "none";
         accountStatus.textContent = `Signed in as ${authUser.email || "your account"}.`;
       } else {
-        chip.textContent = supabaseClient ? "Not signed in" : "Local mode";
+        chip.textContent = store?.kind === "server" ? "Local mode" : "Not signed in";
         button.textContent = "Sign in";
         loginFields.style.display = "block";
         accountStatus.textContent = "";
@@ -2036,6 +2113,7 @@
       document.getElementById("auth-modal").classList.add("open");
       document.getElementById("sign-out-button").style.display = authUser ? "block" : "none";
       if (authUser) loadAccountInvites();
+      document.getElementById("copy-device-button").style.display = store?.kind === "account" && authUser && deviceBoardsToCopy().length ? "block" : "none";
     }
     function closeAuthModal() { document.getElementById("auth-modal").classList.remove("open"); }
     async function signIn() { await authenticate("signInWithPassword"); }
@@ -2985,6 +3063,10 @@
       const file = input.files[0];
       if (!file) return;
       const board = getActiveBoard();
+      if (store.kind === "device") {
+        input.value = "";
+        return alert("Sign in to use your own background image.");
+      }
       if (supabaseClient && authUser) {
         const membership = boardMemberships[board.id];
         if (!membership || !["owner", "editor"].includes(membership.role)) {
