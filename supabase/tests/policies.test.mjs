@@ -136,6 +136,14 @@ for (const kind of ["schema.sql", "migrated"]) {
       }
     });
 
+    test("every save raises the revision, and a stale save changes nothing", async () => {
+      const save = async (name, revision) => (await as(db, name, "update public.boards set data = '{}' where id = $1 and revision = $2 returning revision, updated_at > created_at as touched", [BOARD, revision])).rows;
+      assert.equal(Number((await save("owner", 0))[0].revision), 1);
+      assert.deepEqual(await save("editor", 0), []);
+      assert.equal(Number((await save("editor", 1))[0].revision), 2);
+      await assert.rejects(as(db, "owner", "update public.boards set revision = 99 where id = $1", [BOARD]), denied);
+    });
+
     test("who can delete the board", async () => {
       const remove = async (name) => (await as(db, name, "delete from public.boards where id = $1", [BOARD])).count;
       for (const name of ["editor", "commenter", "viewer", "invited", "outsider", "anon"]) assert.equal(await remove(name), 0, name);

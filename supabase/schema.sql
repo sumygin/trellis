@@ -5,7 +5,9 @@ create table if not exists public.boards (
   data jsonb not null default '{"lists":[]}'::jsonb,
   owner_id uuid not null references auth.users(id) on delete cascade,
   created_at timestamptz not null default now(),
-  updated_at timestamptz not null default now()
+  updated_at timestamptz not null default now(),
+  -- Raised by a trigger on every update. Clients save only if it still matches.
+  revision bigint not null default 0
 );
 
 create table if not exists public.board_members (
@@ -25,6 +27,32 @@ create table if not exists public.board_invitations (
   accepted_at timestamptz,
   created_at timestamptz not null default now()
 );
+
+create or replace function public.bump_board_revision()
+returns trigger language plpgsql set search_path = public as $$
+begin
+  new.revision := old.revision + 1;
+  new.updated_at := now();
+  return new;
+end;
+$$;
+drop trigger if exists boards_bump_revision on public.boards;
+create trigger boards_bump_revision before update on public.boards
+  for each row execute function public.bump_board_revision();
+
+-- Live updates need the table in Supabase's realtime publication.
+do $$
+begin
+  if exists (select 1 from pg_publication where pubname = 'supabase_realtime')
+    and not exists (
+      select 1 from pg_publication_tables
+      where pubname = 'supabase_realtime' and schemaname = 'public' and tablename = 'boards'
+    )
+  then
+    alter publication supabase_realtime add table public.boards;
+  end if;
+end;
+$$;
 
 insert into storage.buckets (id, name, public)
 values ('board-backgrounds', 'board-backgrounds', true)

@@ -204,6 +204,40 @@
       outline-offset: 2px;
     }
 
+    header #save-status { font-size: 12px; padding: 4px 8px; opacity: 1; cursor: default; }
+    header #save-status:hover { background: transparent; }
+    header #save-status.failed { color: #ffb4a8; background: rgba(201, 55, 44, 0.22); cursor: pointer; }
+
+    #toasts {
+      position: fixed;
+      left: 50%;
+      bottom: max(20px, env(safe-area-inset-bottom));
+      transform: translateX(-50%);
+      z-index: 200;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 8px;
+      width: min(440px, calc(100vw - 24px));
+      pointer-events: none;
+    }
+
+    .toast {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      padding: 10px 14px;
+      border-radius: 10px;
+      background: #2a2e32;
+      border: 1px solid var(--control-border);
+      box-shadow: 0 8px 28px rgba(0, 0, 0, 0.4);
+      font-size: 13px;
+      pointer-events: auto;
+    }
+
+    .load-error { margin: 15vh auto 0; text-align: center; display: grid; gap: 10px; justify-items: center; }
+    .read-only .add-card-btn, .read-only .add-list-btn, .read-only .list-meta .icon-btn { display: none; }
+
     /* Horizontal Board Canvas */
     #board-canvas {
       flex: 1;
@@ -742,6 +776,7 @@
       <button id="export-board-btn" onclick="exportBoardToClipboard(this)" title="Copy the whole board as text">Export</button>
     </div>
     <div class="header-right">
+      <button id="save-status" onclick="retrySaves()" aria-live="polite" hidden></button>
       <span class="user-chip" id="user-chip">Local mode</span>
       <button id="auth-button" onclick="openAuthModal()">Sign in</button>
       <label for="bg-upload" class="upload-bg-label">
@@ -753,6 +788,7 @@
   </header>
 
   <main id="board-canvas"></main>
+  <div id="toasts" role="status"></div>
 
   <!-- Card Detail Modal -->
   <div class="modal-backdrop" id="card-modal" onclick="if(event.target===this) closeModal()">
@@ -848,6 +884,7 @@
     let activeCardRef = null; // { listId, cardId }
     let draggedCardRef = null; // { sourceListId, cardId }
     let draggedListId = null;
+    let cardDraft = null; // What is typed in the open add-card form
 
     function sendSyntgridSession(session) {
       if (!window.opener || !session?.access_token) return;
@@ -871,15 +908,20 @@
     }
 
     function activeBoardStorageKey() {
-      return `trellis-active-board:${authUser?.id || "local"}`;
+      return `trellis-active-board:${accountId || "local"}`;
     }
 
     function rememberActiveBoard(boardId) {
-      if (boardId) localStorage.setItem(activeBoardStorageKey(), boardId);
+      try {
+        if (boardId) localStorage.setItem(activeBoardStorageKey(), boardId);
+      } catch {}
     }
 
     function restoreActiveBoard(boards) {
-      const rememberedId = localStorage.getItem(activeBoardStorageKey());
+      let rememberedId = null;
+      try {
+        rememberedId = localStorage.getItem(activeBoardStorageKey());
+      } catch {}
       const rememberedBoard = boards.find((board) => board.id === rememberedId);
       return rememberedBoard?.id || boards[0]?.id || null;
     }
@@ -1098,6 +1140,7 @@
     }
 
     // --- 3. AUTOMATIONS ENGINE ---
+    // <automations>
     function getActiveBoard() {
       return state.boards.find((b) => b.id === state.activeBoardId) || state.boards[0];
     }
@@ -1105,7 +1148,10 @@
     function ensureListByName(board, targetName, placeFirst = false) {
       let list = board.lists.find((l) => l.name.toLowerCase() === targetName.toLowerCase());
       if (!list) {
-        list = { id: "list-" + Date.now() + Math.random().toString(36).slice(2, 6), name: targetName, cards: [] };
+        // The same id on every device, so two devices never create the list twice.
+        const id = "list-auto-" + targetName.toLowerCase().replace(/\s+/g, "-");
+        const taken = board.lists.some((l) => l.id === id);
+        list = { id: taken ? id + "-" + Date.now() : id, name: targetName, cards: [] };
         if (placeFirst) board.lists.unshift(list);
         else board.lists.push(list);
       }
@@ -1169,7 +1215,7 @@
           changed = true;
 
           const nextDue = formatLocalDue(nextWeeklyOccurrence(rec.weekday, rec.time, now));
-          const exists = allCards.some((c) => c.recurrence?.seriesId === rec.seriesId && c.due === nextDue);
+          const exists = allCards.some((c) => c.id === `card-${rec.seriesId}-${nextDue.replace(/\D/g, "")}` || c.recurrence?.seriesId === rec.seriesId && c.due === nextDue);
           if (exists) continue;
 
           const isWorkList = (l) => !["due today", "done"].includes(l.name.toLowerCase());
@@ -1177,7 +1223,8 @@
             || board.lists.find(isWorkList)
             || list;
           const nextCard = {
-            id: "card-" + Date.now() + Math.random().toString(36).slice(2, 6),
+            // The same id on every device, so two devices never create the copy twice.
+            id: `card-${rec.seriesId}-${nextDue.replace(/\D/g, "")}`,
             title: card.title,
             description: card.description || "",
             due: nextDue,
@@ -1198,12 +1245,7 @@
     }
 
     // Automation: Check if any incomplete cards have reached their due moment -> Move to top of "DUE TODAY"
-    function runDueMomentAutomations() {
-      if (!state) return;
-      const board = getActiveBoard();
-      if (!board) return;
-
-      const now = new Date();
+    function applyAutomations(board, now) {
       const endOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 23, 59, 59);
       let changed = scheduleRecurringCards(board, now);
 
@@ -1227,9 +1269,25 @@
         }
       }
 
-      if (changed) {
-        saveState();
+      return changed;
+    }
+    // </automations>
+
+    let automationsRunning = false;
+    async function runDueMomentAutomations() {
+      const board = ready && getActiveBoard();
+      if (!board || automationsRunning || !canEdit(board)) return;
+      if (!applyAutomations(clone(board), new Date())) return;
+      automationsRunning = true;
+      try {
+        // Never act on an old copy: fetch the latest board, then decide again.
+        if (!(await refreshBoards())) return;
+        const fresh = getActiveBoard();
+        if (!fresh || !canEdit(fresh) || !applyAutomations(fresh, new Date())) return;
+        saveBoard(fresh);
         renderBoard();
+      } finally {
+        automationsRunning = false;
       }
     }
 
@@ -1254,8 +1312,12 @@
           const res = await fetch(`/api/preview?url=${encodeURIComponent(u)}`);
           const data = await res.json();
           if (data.image) {
-            card.coverImage = data.image;
-            await saveState();
+            // The board may have been reloaded meanwhile, so find the card again.
+            const board = state.boards.find((item) => item.lists.some((list) => list.cards.some((c) => c.id === card.id)));
+            const current = board?.lists.flatMap((list) => list.cards).find((c) => c.id === card.id);
+            if (!current) return;
+            current.coverImage = data.image;
+            saveBoard(board);
             renderBoard();
             break;
           }
@@ -1263,119 +1325,693 @@
       }
     }
 
+    // --- SYNC CORE (pure functions, tested by tests/core.test.mjs) ---
+    // <sync-core>
+    const clone = (value) => JSON.parse(JSON.stringify(value));
+
+    // Postgres reorders JSON keys, so compare with keys sorted.
+    function stableJson(value) {
+      if (Array.isArray(value)) return `[${value.map((item) => stableJson(item ?? null)).join(",")}]`;
+      if (value && typeof value === "object") {
+        return `{${Object.keys(value).filter((key) => value[key] !== undefined).sort().map((key) => `${JSON.stringify(key)}:${stableJson(value[key])}`).join(",")}}`;
+      }
+      return JSON.stringify(value ?? null);
+    }
+    const isSame = (a, b) => stableJson(a) === stableJson(b);
+
+    // Returns the saved part of a board. Old checklist items have no id, so they get a
+    // predictable one: every device must choose the same id for the same item.
+    function boardContent(board) {
+      const usedCards = new Set();
+      const unique = (id, used) => {
+        let result = id;
+        for (let n = 2; used.has(result); n++) result = `${id}-${n}`;
+        used.add(result);
+        return result;
+      };
+      const usedLists = new Set();
+      return {
+        name: board.name,
+        background: board.background || "",
+        lists: clone(board.lists || []).map((list, listIndex) => ({
+          ...list,
+          id: unique(String(list.id ?? `list-${listIndex}`), usedLists),
+          cards: (list.cards || []).map((card, cardIndex) => {
+            const cardId = unique(String(card.id ?? `${list.id}-card-${cardIndex}`), usedCards);
+            const usedItems = new Set();
+            const result = { ...card, id: cardId };
+            if (card.checklist) {
+              result.checklist = card.checklist.map((item, index) => ({ ...item, id: unique(item.id || `${cardId}-item-${index}`, usedItems) }));
+            }
+            return result;
+          })
+        }))
+      };
+    }
+
+    // Keeps the order of whichever side changed it, and slots the other side's extra ids in
+    // after the neighbour they followed.
+    function mergeOrder(base, local, remote, keep) {
+      const inLocal = new Set(local);
+      const inBase = new Set(base);
+      const localMoved = !isSame(base.filter((id) => inLocal.has(id)), local.filter((id) => inBase.has(id)));
+      const [primary, secondary] = localMoved ? [local, remote] : [remote, local];
+      const order = primary.filter((id) => keep.has(id));
+      secondary.forEach((id, index) => {
+        if (!keep.has(id) || order.includes(id)) return;
+        let at = 0;
+        for (let i = index - 1; i >= 0; i--) {
+          const found = order.indexOf(secondary[i]);
+          if (found !== -1) { at = found + 1; break; }
+        }
+        order.splice(at, 0, id);
+      });
+      return order;
+    }
+
+    // What a person changed, without the bookkeeping that automations write.
+    function userPart(card) {
+      const { _previousListId, _movedForDue, recurrence, ...rest } = card;
+      if (!recurrence) return rest;
+      const { spawned, ...schedule } = recurrence;
+      return { ...rest, recurrence: schedule };
+    }
+    const userEdited = (before, after) => !isSame(userPart(before), userPart(after));
+
+    function mergeChecklist(base = [], local = [], remote = []) {
+      const byId = (items) => new Map(items.map((item) => [item.id, item]));
+      const [b, l, r] = [byId(base), byId(local), byId(remote)];
+      const kept = new Map();
+      for (const id of new Set([...l.keys(), ...r.keys()])) {
+        const [was, mine, theirs] = [b.get(id), l.get(id), r.get(id)];
+        if (mine && theirs) {
+          const item = { ...theirs };
+          for (const key of Object.keys(mine)) if (!was || !isSame(mine[key], was[key])) item[key] = mine[key];
+          kept.set(id, item);
+        } else if (!was || !isSame(was, mine || theirs)) {
+          kept.set(id, mine || theirs);
+        }
+      }
+      return mergeOrder([...b.keys()], [...l.keys()], [...r.keys()], kept).map((id) => kept.get(id));
+    }
+
+    function mergeCard(base, local, remote, notes) {
+      const was = base || {};
+      const card = {};
+      for (const key of new Set([...Object.keys(remote), ...Object.keys(local)])) {
+        const value = isSame(local[key], was[key]) ? remote[key] : local[key];
+        if (value !== undefined) card[key] = value;
+      }
+      if (local.checklist || remote.checklist) card.checklist = mergeChecklist(was.checklist, local.checklist, remote.checklist);
+      if (local.links || remote.links) {
+        const [b, l, r] = [was.links || [], local.links || [], remote.links || []];
+        const kept = new Set([...l, ...r].filter((url) => (l.includes(url) && r.includes(url)) || !b.includes(url)));
+        card.links = mergeOrder(b, l, r, kept);
+      }
+
+      // A schedule changed by a person beats the "next copy created" mark set by an automation.
+      const schedule = (value) => { const { spawned, ...rest } = value || {}; return rest; };
+      if (isSame(schedule(local.recurrence), schedule(was.recurrence))) {
+        card.recurrence = remote.recurrence && { ...remote.recurrence };
+        if (card.recurrence && isSame(schedule(local.recurrence), schedule(remote.recurrence)) && isSame(local.due, remote.due)) {
+          card.recurrence.spawned = Boolean(local.recurrence.spawned || remote.recurrence.spawned);
+        }
+      } else {
+        card.recurrence = local.recurrence;
+      }
+      if (!card.recurrence) delete card.recurrence;
+
+      // Both sides rewrote the same text: keep both versions.
+      const clash = (key) => !isSame(local[key], was[key]) && !isSame(remote[key], was[key]) && !isSame(local[key], remote[key]);
+      if (clash("description") && local.description && remote.description) {
+        if (remote.description.includes(local.description)) card.description = remote.description;
+        else if (!local.description.includes(remote.description)) {
+          card.description = `${remote.description}\n\n--- Also written on another device ---\n${local.description}`;
+          notes.add("Two versions of a description were both kept.");
+        }
+      }
+      if (clash("title") && remote.title) {
+        card.description = `${card.description || ""}\n\nOther title: ${remote.title}`.trim();
+        notes.add("A card was renamed in two places. The other title is in its description.");
+      }
+      return card;
+    }
+
+    // Reapplies the changes between `base` and `local` on top of `remote`.
+    // Deletes: an edit on one side beats a delete on the other, so no writing is lost.
+    // Moves: the local move wins, unless the card was completed on the other side.
+    function mergeBoard(base, local, remote) {
+      const notes = new Set();
+      const place = (board) => new Map(board.lists.flatMap((list) => list.cards.map((card) => [card.id, { card, listId: list.id }])));
+      const listsOf = (board) => new Map(board.lists.map((list) => [list.id, list]));
+      const [b, l, r] = [place(base), place(local), place(remote)];
+      const [bLists, lLists, rLists] = [listsOf(base), listsOf(local), listsOf(remote)];
+
+      const cards = new Map();
+      for (const id of new Set([...r.keys(), ...l.keys()])) {
+        const [was, mine, theirs] = [b.get(id), l.get(id), r.get(id)];
+        if (mine && theirs) {
+          const movedHere = !was || was.listId !== mine.listId;
+          const completedThere = was && theirs.card.completed !== was.card.completed && mine.card.completed === was.card.completed;
+          cards.set(id, { card: mergeCard(was?.card, mine.card, theirs.card, notes), listId: movedHere && !completedThere ? mine.listId : theirs.listId });
+        } else if (mine) {
+          if (!was) cards.set(id, mine);
+          else if (userEdited(was.card, mine.card)) {
+            cards.set(id, mine);
+            notes.add("A card you edited was deleted elsewhere. Your version was kept.");
+          }
+        } else if (!was) {
+          cards.set(id, theirs);
+        } else if (userEdited(was.card, theirs.card)) {
+          cards.set(id, theirs);
+          notes.add("A card you deleted was edited elsewhere, so it was kept.");
+        } else if (!lLists.has(was.listId) && theirs.listId !== was.listId) {
+          cards.set(id, theirs); // Its old list was deleted here, but it had already moved out.
+        }
+      }
+
+      const used = new Set([...cards.values()].map((entry) => entry.listId));
+      const lists = new Map();
+      for (const id of new Set([...rLists.keys(), ...lLists.keys()])) {
+        const [was, mine, theirs] = [bLists.get(id), lLists.get(id), rLists.get(id)];
+        if (was && !(mine && theirs) && !used.has(id)) continue; // Deleted on one side and empty.
+        const merged = { ...(theirs || mine) };
+        if (mine && theirs) for (const key of Object.keys(mine)) if (key !== "cards" && !isSame(mine[key], was?.[key])) merged[key] = mine[key];
+        if (was && !(mine && theirs)) notes.add("A deleted list was kept because it has new or edited cards.");
+        lists.set(id, merged);
+      }
+
+      const ids = (list) => (list?.cards || []).map((card) => card.id);
+      const pick = (key) => (isSame(local[key], base[key]) ? remote[key] : local[key]);
+      return {
+        board: {
+          name: pick("name"),
+          background: pick("background"),
+          lists: mergeOrder([...bLists.keys()], [...lLists.keys()], [...rLists.keys()], lists).map((id) => {
+            const members = new Set([...cards].filter(([, entry]) => entry.listId === id).map(([cardId]) => cardId));
+            const order = mergeOrder(ids(bLists.get(id)), ids(lLists.get(id)), ids(rLists.get(id)), members);
+            return { ...lists.get(id), cards: order.map((cardId) => cards.get(cardId).card) };
+          })
+        },
+        notes: [...notes]
+      };
+    }
+    // </sync-core>
+
     // --- 5. DATA PERSISTENCE ---
+    // A store reads and writes boards in one place: the account, the local Python server or
+    // this browser. `sync` remembers, per board, the last version known to be saved there.
+    let store = null;
+    let accountId = null;       // Stays set when a session expires, so unsaved work keeps its owner.
+    let sessionLost = false;
+    let signingOut = false;
+    let ready = false;
+    let hasRevision = true;     // False until the board_revision migration has been run.
+    let loadedAt = 0;
+    const sync = new Map();     // boardId -> { base, revision, saving, error, attempts, timer, addedAt, unsavedKeys }
+    const TAB_ID = Math.random().toString(36).slice(2, 10);
+    const EDIT_ROLES = ["owner", "editor"];
+
+    const newId = (prefix) => `${prefix}-${Date.now()}${Math.random().toString(36).slice(2, 8)}`;
+    const canEdit = (board) => EDIT_ROLES.includes(boardMemberships[board?.id]?.role || "viewer");
+
+    function starterLists() {
+      return ["DUE TODAY", "To Do", "Done"].map((name) => ({ id: newId("list"), name, cards: [] }));
+    }
+
+    function check({ data, error }) {
+      if (error) throw Object.assign(new Error(error.message || "Request failed"), { code: error.code });
+      return data;
+    }
+
+    // Boards in one JSON document: data.json on the Python server, or this browser's storage.
+    function createDocumentStore(kind, read, write) {
+      let queue = Promise.resolve();
+      const locked = (task) => {
+        const run = queue.then(task);
+        queue = run.catch(() => {});
+        return run;
+      };
+      const present = (board) => ({ id: board.id, role: "owner", ...boardContent(board) });
+      return {
+        kind,
+        load: async () => ((await read()).boards || []).map(present),
+        save: (id, content, entry) => locked(async () => {
+          const doc = await read();
+          const stored = doc.boards.find((board) => board.id === id);
+          if (!stored) return { gone: true };
+          if (!isSame(boardContent(stored), entry.base)) return { conflict: present(stored) };
+          Object.assign(stored, content);
+          await write(doc);
+          return { saved: true };
+        }),
+        create: (content) => locked(async () => {
+          const doc = await read();
+          const board = { id: newId("board"), ...content };
+          doc.boards.push(board);
+          await write(doc);
+          return present(board);
+        }),
+        remove: (id) => locked(async () => {
+          const doc = await read();
+          doc.boards = doc.boards.filter((board) => board.id !== id);
+          await write(doc);
+        })
+      };
+    }
+
+    async function fetchServerData() {
+      const res = await fetch("/api/data", { cache: "no-store" });
+      if (!res.ok || !res.headers.get("Content-Type")?.includes("application/json")) {
+        throw Object.assign(new Error("Local data API unavailable"), { missing: true });
+      }
+      return res.json();
+    }
+
+    const createServerStore = () => createDocumentStore("server", fetchServerData, async (doc) => {
+      const res = await fetch("/api/data", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(doc)
+      });
+      if (!res.ok) throw new Error("The local server could not save.");
+    });
+
+    const DEVICE_KEY = "trellis-device-boards";
+    const readDeviceDocument = () => JSON.parse(localStorage.getItem(DEVICE_KEY) || "null");
+    const createDeviceStore = () => createDocumentStore(
+      "device",
+      () => readDeviceDocument() || { boards: [] },
+      (doc) => localStorage.setItem(DEVICE_KEY, JSON.stringify(doc))
+    );
+
+    function createAccountStore() {
+      const columns = () => `id, name, background, data${hasRevision ? ", revision" : ""}`;
+      const present = (row, role) => ({
+        id: row.id, role, revision: row.revision,
+        ...boardContent({ name: row.name, background: row.background, lists: row.data?.lists })
+      });
+      const fetchOne = async (id) => {
+        const row = check(await supabaseClient.from("boards").select(columns()).eq("id", id).maybeSingle());
+        return row && present(row, boardMemberships[id]?.role);
+      };
+      return {
+        kind: "account",
+        async load() {
+          const query = () => supabaseClient.from("board_members").select(`board_id, role, boards(${columns()})`).eq("user_id", accountId);
+          let result = await query();
+          if (result.error?.code === "42703" && hasRevision) {
+            hasRevision = false;
+            result = await query();
+          }
+          return check(result).filter((row) => row.boards).map((row) => present(row.boards, row.role));
+        },
+        async save(id, content, entry) {
+          let update = supabaseClient.from("boards")
+            .update({ name: content.name, background: content.background, data: { lists: content.lists } })
+            .eq("id", id);
+          if (hasRevision) {
+            update = update.eq("revision", entry.revision);
+          } else {
+            const latest = await fetchOne(id);
+            if (!latest) return { gone: true };
+            if (!isSame(boardContent(latest), entry.base)) return { conflict: latest };
+          }
+          const rows = check(await update.select(hasRevision ? "id, revision" : "id"));
+          if (rows.length) return { saved: true, revision: rows[0].revision };
+          // Nothing matched: someone saved first, or this account may no longer edit.
+          const latest = await fetchOne(id);
+          if (!latest) return { gone: true };
+          if (!hasRevision || latest.revision === entry.revision) return { forbidden: true };
+          return { conflict: latest };
+        },
+        async create(content) {
+          const row = check(await supabaseClient.rpc("create_board", {
+            board_name: content.name, board_background: content.background || "", board_data: { lists: content.lists }
+          }));
+          return present(row, "owner");
+        },
+        async remove(id) {
+          const rows = check(await supabaseClient.from("boards").delete().eq("id", id).select("id"));
+          if (!rows.length) throw new Error("Only the board owner can delete this board.");
+        }
+      };
+    }
+
+    function adoptBoard(saved) {
+      const { id, role, revision, ...content } = saved;
+      const board = { id, ...clone(content) };
+      state.boards.push(board);
+      boardMemberships[id] = { role };
+      sync.set(id, { base: content, revision, saving: null, error: "", attempts: 0, timer: null, addedAt: Date.now(), unsavedKeys: new Set() });
+      return board;
+    }
+
+    // Brings in a newer saved version and reapplies this tab's unsaved changes on top of it.
+    function absorb(board, saved) {
+      const entry = sync.get(board.id);
+      const { id, role, revision, ...latest } = saved;
+      const { board: merged, notes } = mergeBoard(entry.base, boardContent(board), latest);
+      Object.assign(board, clone(merged));
+      entry.base = latest;
+      entry.revision = revision;
+      if (role) boardMemberships[id] = { role };
+      notes.forEach((note) => showToast(note));
+    }
+
+    const isUnsaved = (board) => !isSame(boardContent(board), sync.get(board.id).base);
+
+    // Unsaved changes are kept in this browser until the store has them.
+    const unsavedPrefix = () => `trellis-unsaved:${accountId || store.kind}:`;
+
+    function rememberUnsaved(board) {
+      const entry = sync.get(board.id);
+      if (store.kind === "device") return;
+      const key = `${unsavedPrefix()}${board.id}:${TAB_ID}`;
+      try {
+        localStorage.setItem(key, JSON.stringify({ boardId: board.id, base: entry.base, local: boardContent(board) }));
+        entry.unsavedKeys.add(key);
+      } catch (error) {
+        console.warn("Could not keep a local copy of unsaved changes.", error);
+      }
+    }
+
+    function forgetUnsaved(entry) {
+      try {
+        entry.unsavedKeys.forEach((key) => localStorage.removeItem(key));
+      } catch {}
+      entry.unsavedKeys.clear();
+    }
+
+    function restoreUnsaved() {
+      let keys = [];
+      try {
+        keys = Object.keys(localStorage).filter((key) => key.startsWith(unsavedPrefix()));
+      } catch {}
+      for (const key of keys) {
+        try {
+          const kept = JSON.parse(localStorage.getItem(key));
+          const board = state.boards.find((item) => item.id === kept.boardId);
+          if (!board || !canEdit(board)) continue; // Keep the copy: access may come back.
+          Object.assign(board, clone(mergeBoard(kept.base, kept.local, boardContent(board)).board));
+          sync.get(board.id).unsavedKeys.add(key);
+        } catch (error) {
+          console.warn("Could not restore unsaved changes.", error);
+        }
+      }
+      state.boards.forEach((board) => saveBoard(board));
+    }
+
+    // Saves the active board in the background. The screen never waits for the network.
+    async function saveState() {
+      const board = getActiveBoard();
+      if (board) saveBoard(board);
+    }
+
+    function saveBoard(board) {
+      const entry = sync.get(board.id);
+      if (!entry) return;
+      if (!canEdit(board)) {
+        if (isUnsaved(board)) {
+          Object.assign(board, clone(entry.base));
+          showToast("You can only view this board.");
+        }
+        entry.error = "";
+        return;
+      }
+      if (isUnsaved(board)) rememberUnsaved(board);
+      flushBoard(board.id);
+    }
+
+    function flushBoard(id) {
+      const entry = sync.get(id);
+      if (!entry || entry.saving) return entry?.saving;
+      clearTimeout(entry.timer);
+      const run = sendChanges(id, entry);
+      if (!entry.finished) entry.saving = run;
+      entry.finished = false;
+      updateSaveStatus();
+      return run;
+    }
+
+    async function sendChanges(id, entry) {
+      entry.finished = false;
+      try {
+        for (let round = 0; ; round++) {
+          const board = state.boards.find((item) => item.id === id);
+          if (!board) break;
+          const content = boardContent(board);
+          if (isSame(content, entry.base)) {
+            forgetUnsaved(entry);
+            break;
+          }
+          if (sessionLost) throw Object.assign(new Error("Signed out. Sign in to save"), { final: true });
+          if (round === 10) throw new Error("Not saved, retry");
+          const result = await store.save(id, content, entry);
+          if (result.gone) throw Object.assign(new Error("Not saved: this board was deleted or you lost access"), { final: true });
+          if (result.forbidden) throw Object.assign(new Error("Not saved: you can no longer edit this board"), { final: true });
+          if (result.conflict) {
+            absorb(board, result.conflict);
+            renderBoard();
+          } else if (result.revision === undefined || result.revision > entry.revision) {
+            entry.base = content;
+            entry.revision = result.revision;
+          }
+        }
+        entry.error = "";
+        entry.attempts = 0;
+      } catch (error) {
+        console.warn("Save failed.", error);
+        await checkSession();
+        if (sessionLost) error = Object.assign(new Error("Signed out. Sign in to save"), { final: true });
+        entry.error = error.final ? error.message : "Not saved, retry";
+        if (!error.final) {
+          entry.attempts += 1;
+          entry.timer = setTimeout(() => flushBoard(id), Math.min(60000, 1000 * 2 ** entry.attempts));
+        }
+      }
+      entry.saving = null;
+      entry.finished = true;
+      updateSaveStatus();
+    }
+
+    // supabase-js sends requests anonymously once a session has expired, without always
+    // reporting it, so a failed request is the moment to find out.
+    async function checkSession() {
+      if (store?.kind !== "account" || sessionLost) return;
+      try {
+        const { data, error } = await supabaseClient.auth.getSession();
+        if (!data.session && !/fetch/i.test(error?.message || "")) {
+          sessionLost = true;
+          authUser = null;
+          updateAccountUi();
+        }
+      } catch {}
+    }
+
+    function retrySaves() {
+      if (sessionLost) return openAuthModal();
+      refreshBoards().then(() => state.boards.forEach((board) => flushBoard(board.id)));
+    }
+
+    function updateSaveStatus() {
+      const status = document.getElementById("save-status");
+      if (!ready || !store || !state.boards.length) {
+        status.hidden = true;
+        return;
+      }
+      const entries = [...sync.values()];
+      const failed = entries.find((entry) => entry.error);
+      const saving = entries.some((entry) => entry.saving);
+      const saved = store.kind === "device" ? "Saved on this device" : "Saved";
+      status.hidden = false;
+      status.className = failed ? "failed" : saving ? "saving" : "saved";
+      status.textContent = failed ? failed.error : sessionLost ? "Signed out. Sign in to save" : saving ? "Saving" : saved;
+      status.disabled = !failed && !sessionLost;
+    }
+
+    // Gets the latest boards. Returns false when they could not be fetched.
+    let refreshing = null;
+    function refreshBoards() {
+      if (!ready || !store || sessionLost) return Promise.resolve(false);
+      refreshing ||= fetchLatest().finally(() => { refreshing = null; });
+      return refreshing;
+    }
+
+    async function fetchLatest() {
+      const startedAt = Date.now();
+      const source = store;
+      let latest;
+      try {
+        latest = await source.load();
+      } catch (error) {
+        console.warn("Could not refresh boards.", error);
+        await checkSession();
+        updateSaveStatus();
+        return false;
+      }
+      if (source !== store || sessionLost) return false;
+      if (!latest.length) {
+        await checkSession();
+        updateSaveStatus();
+        return false;
+      }
+      loadedAt = Date.now();
+      let changed = false;
+      for (const saved of latest) {
+        const board = state.boards.find((item) => item.id === saved.id);
+        if (!board) {
+          adoptBoard(saved);
+          changed = true;
+          continue;
+        }
+        const entry = sync.get(board.id);
+        changed ||= boardMemberships[board.id]?.role !== saved.role;
+        boardMemberships[board.id] = { role: saved.role };
+        // Ignore answers that are older than what this tab already saved.
+        if (saved.revision === undefined ? entry.saving : saved.revision <= entry.revision) continue;
+        if (!isSame(boardContent(saved), entry.base)) {
+          absorb(board, saved);
+          changed = true;
+        } else {
+          entry.revision = saved.revision;
+        }
+      }
+      const missing = state.boards.filter((board) => !latest.some((saved) => saved.id === board.id) && sync.get(board.id).addedAt < startedAt);
+      for (const board of missing) {
+        showToast(isUnsaved(board)
+          ? `"${board.name}" is no longer available. Your unsaved changes are kept on this device.`
+          : `"${board.name}" is no longer available.`);
+        clearTimeout(sync.get(board.id).timer);
+        sync.delete(board.id);
+        delete boardMemberships[board.id];
+        state.boards = state.boards.filter((item) => item !== board);
+        changed = true;
+      }
+      if (!state.boards.some((board) => board.id === state.activeBoardId)) state.activeBoardId = restoreActiveBoard(state.boards);
+      if (changed) renderBoard();
+      state.boards.forEach((board) => { if (isUnsaved(board)) saveBoard(board); });
+      updateSaveStatus();
+      return true;
+    }
+
+    async function openStore(nextStore) {
+      ready = false;
+      sync.forEach((entry) => clearTimeout(entry.timer));
+      const boards = await nextStore.load();
+      store = nextStore;
+      sync.clear();
+      boardMemberships = {};
+      state = { activeBoardId: null, boards: [] };
+      if (!boards.length) boards.push(await store.create({ name: "Personal Board", background: "", lists: starterLists() }));
+      boards.forEach(adoptBoard);
+      state.activeBoardId = restoreActiveBoard(state.boards);
+      rememberActiveBoard(state.activeBoardId);
+      loadedAt = Date.now();
+      ready = true;
+      restoreUnsaved();
+      if (store.kind === "account") subscribeToBoards();
+      renderBoard();
+      updateAccountUi();
+      updateSaveStatus();
+      runDueMomentAutomations();
+    }
+
+    function subscribeToBoards() {
+      if (realtimeChannel) supabaseClient.removeChannel(realtimeChannel);
+      realtimeChannel = supabaseClient.channel("trellis-boards")
+        .on("postgres_changes", { event: "UPDATE", schema: "public", table: "boards" }, ({ new: row }) => {
+          const entry = sync.get(row.id);
+          if (entry && !(row.revision <= entry.revision)) refreshBoards();
+        })
+        // Runs on every reconnect too: changes may have been missed in between.
+        .subscribe((status) => { if (status === "SUBSCRIBED" && Date.now() - loadedAt > 1000) refreshBoards(); });
+    }
+
+    function showLoadError(message) {
+      const canvas = document.getElementById("board-canvas");
+      canvas.innerHTML = `<div class="load-error"><p>Could not load your boards.</p><p class="status-text">${escapeHtml(message)}</p><button>Try again</button></div>`;
+      canvas.querySelector("button").addEventListener("click", loadState);
+    }
+
+    async function openSignedOutStore() {
+      try {
+        await fetchServerData();
+        await openStore(createServerStore());
+      } catch (error) {
+        // /api/data only exists on the local Python server, not on Vercel.
+        if (!error.missing) throw error;
+        await openStore(createDeviceStore());
+      }
+    }
+
+    async function handleSession(session) {
+      sendSyntgridSession(session);
+      authUser = session?.user || null;
+      if (authUser && authUser.id === accountId) {
+        const returned = sessionLost;
+        sessionLost = false;
+        if (returned) retrySaves();
+        else if (Date.now() - loadedAt > 2000) refreshBoards();
+      } else if (authUser) {
+        accountId = authUser.id;
+        sessionLost = false;
+        await openStore(createAccountStore());
+      } else if (accountId && !signingOut) {
+        sessionLost = true; // Keep the boards on screen and keep edits on this device.
+      }
+      updateAccountUi();
+      updateSaveStatus();
+    }
+
     async function loadState() {
       try {
         // Recover redirects that came back as "/##access_token=…" (older redirectTo bug).
         if (window.location.hash.startsWith("##")) {
           history.replaceState(null, "", window.location.pathname + window.location.search + window.location.hash.slice(1));
         }
-        const config = await (await fetch("/api/config")).json();
-        if (config.supabaseUrl && config.supabaseAnonKey && window.supabase) {
-          supabaseClient = window.supabase.createClient(config.supabaseUrl, config.supabaseAnonKey);
-          const session = (await supabaseClient.auth.getSession()).data.session;
-          authUser = session?.user || null;
+        if (!supabaseClient) {
+          const res = await fetch("/api/config");
+          const isJson = res.headers.get("Content-Type")?.includes("application/json");
+          const config = res.ok && isJson ? await res.json() : {};
+          if (config.supabaseUrl && config.supabaseAnonKey && window.supabase) {
+            supabaseClient = window.supabase.createClient(config.supabaseUrl, config.supabaseAnonKey);
+            // Supabase calls made inside this callback can deadlock, so leave it first.
+            supabaseClient.auth.onAuthStateChange((event, session) => {
+              if (event === "INITIAL_SESSION") return;
+              setTimeout(() => handleSession(session).catch((error) => showLoadError(error.message)), 0);
+            });
+          }
+        }
+        const session = supabaseClient ? (await supabaseClient.auth.getSession()).data.session : null;
+        if (session) {
           sendSyntgridSession(session);
-          supabaseClient.auth.onAuthStateChange((_event, nextSession) => {
-            authUser = nextSession?.user || null;
-            sendSyntgridSession(nextSession);
-            updateAccountUi();
-            if (authUser) {
-              loadSupabaseState().then(renderBoard).catch((error) => alert(`Could not load your boards: ${error.message}`));
-            }
-          });
+          authUser = session.user;
+          accountId = authUser.id;
+          await openStore(createAccountStore());
+        } else {
+          await openSignedOutStore();
         }
       } catch (error) {
-        console.warn("Supabase configuration unavailable; using local mode.", error);
+        console.error(error);
+        showLoadError(error.message);
       }
-      if (authUser) {
-        try {
-          await loadSupabaseState();
-        } catch (error) {
-          console.error(error);
-          alert(`Could not load your boards: ${error.message}`);
-          state = { activeBoardId: "local-board", boards: [{ id: "local-board", name: "Local Board", background: "", lists: [] }] };
-        }
-      }
-      else {
-        try {
-          const res = await fetch("/api/data");
-          if (!res.ok || !res.headers.get("Content-Type")?.includes("application/json")) throw new Error("Local data API unavailable");
-          state = await res.json();
-        } catch (error) {
-          // /api/data only exists on the local Python server, not on Vercel.
-          console.warn(error);
-          state = { boards: [{ id: "local-board", name: "Local Board", background: "", lists: [] }] };
-        }
-        state.activeBoardId = restoreActiveBoard(state.boards);
-        rememberActiveBoard(state.activeBoardId);
-      }
-      runDueMomentAutomations();
-      renderBoard();
       updateAccountUi();
     }
 
-    async function saveState() {
-      if (supabaseClient && authUser) {
-        const board = getActiveBoard();
-        if (!board) return;
-        const membership = boardMemberships[board.id];
-        if (membership && !["owner", "editor"].includes(membership.role)) {
-          alert("You do not have permission to edit this board.");
-          return;
-        }
-        const { error } = await supabaseClient.from("boards").update({
-          name: board.name, background: board.background, data: { lists: board.lists }
-        }).eq("id", board.id);
-        if (error) throw error;
-        return;
-      }
-      await fetch("/api/data", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(state)
+    // Catch up after this tab or its connection has been away.
+    function catchUp() {
+      if (document.hidden || Date.now() - loadedAt < 2000) return;
+      refreshBoards().then((fresh) => {
+        if (!fresh) return;
+        state.boards.forEach((board) => { if (sync.get(board.id).error) flushBoard(board.id); });
+        runDueMomentAutomations();
       });
     }
-
-    async function loadSupabaseState() {
-      const { data, error } = await supabaseClient.from("board_members")
-        .select("board_id, role, boards(id, name, background, data)")
-        .eq("user_id", authUser.id);
-      if (error) throw error;
-      boardMemberships = Object.fromEntries((data || []).map((m) => [m.board_id, { role: m.role }]));
-      const boards = (data || []).map((m) => ({ id: m.boards.id, name: m.boards.name, background: m.boards.background || "", lists: m.boards.data?.lists || [] }));
-      if (!boards.length) {
-        const source = {
-          name: "Personal Board",
-          background: "",
-          lists: [
-            { id: "list-due-today-" + Date.now(), name: "DUE TODAY", cards: [] },
-            { id: "list-to-do-" + Date.now(), name: "To Do", cards: [] },
-            { id: "list-done-" + Date.now(), name: "Done", cards: [] }
-          ]
-        };
-        const created = await supabaseClient.rpc("create_board", {
-          board_name: source.name,
-          board_background: source.background || "",
-          board_data: { lists: source.lists }
-        });
-        if (created.error) throw created.error;
-        const createdBoard = created.data;
-        state = { activeBoardId: createdBoard.id, boards: [{ id: createdBoard.id, name: createdBoard.name, background: createdBoard.background, lists: source.lists }] };
-        boardMemberships[createdBoard.id] = { role: "owner" };
-      } else {
-        state = { activeBoardId: restoreActiveBoard(boards), boards };
-      }
-      rememberActiveBoard(state.activeBoardId);
-      if (realtimeChannel) supabaseClient.removeChannel(realtimeChannel);
-      realtimeChannel = supabaseClient.channel("trellis-boards").on("postgres_changes", { event: "UPDATE", schema: "public", table: "boards" }, (payload) => {
-        const board = state?.boards.find((item) => item.id === payload.new.id);
-        if (board && payload.new.updated_at) {
-          board.name = payload.new.name; board.background = payload.new.background || ""; board.lists = payload.new.data?.lists || [];
-          renderBoard();
-        }
-      }).subscribe();
-    }
+    document.addEventListener("visibilitychange", catchUp);
+    window.addEventListener("focus", catchUp);
+    window.addEventListener("online", () => { loadedAt = 0; catchUp(); });
+    window.addEventListener("storage", (event) => { if (event.key === DEVICE_KEY && store?.kind === "device") refreshBoards(); });
 
     function updateAccountUi() {
       const chip = document.getElementById("user-chip");
@@ -1423,6 +2059,9 @@
       if (!result.error && method === "signInWithPassword") closeAuthModal();
     }
     async function signOut() {
+      if (state?.boards.some((board) => sync.has(board.id) && isUnsaved(board))
+        && !confirm("Some changes are not saved to your account yet. They stay on this device until you sign in again. Sign out?")) return;
+      signingOut = true;
       if (supabaseClient) await supabaseClient.auth.signOut();
       authUser = null; closeAuthModal(); location.reload();
     }
@@ -1443,8 +2082,7 @@
       const { error } = await supabaseClient.rpc("accept_board_invitation", { invitation_id: invitationId });
       if (error) return alert(error.message);
       closeAuthModal();
-      await loadSupabaseState();
-      renderBoard();
+      await refreshBoards();
     }
 
     async function openInviteModal() {
@@ -1471,6 +2109,15 @@
     }
 
     // --- 6. RENDERING ---
+    function showToast(message, { duration = 5000 } = {}) {
+      const toasts = document.getElementById("toasts");
+      const toast = document.createElement("div");
+      toast.className = "toast";
+      toast.textContent = message;
+      toasts.append(toast);
+      setTimeout(() => toast.remove(), duration);
+    }
+
     function escapeHtml(value) {
       return String(value ?? "")
         .replace(/&/g, "&amp;")
@@ -1499,15 +2146,19 @@
 
     function renderBoard() {
       const board = getActiveBoard();
+      if (!board) return;
       const select = document.getElementById("board-select");
       select.innerHTML = state.boards
         .map((b) => `<option value="${escapeHtml(b.id)}" ${b.id === board.id ? "selected" : ""}>${escapeHtml(b.name)}</option>`)
         .join("");
 
-      document.body.style.backgroundImage = board.background ? `url('${board.background}')` : "none";
+      document.body.style.backgroundImage = board.background ? `url(${JSON.stringify(board.background)})` : "none";
 
       const canvas = document.getElementById("board-canvas");
+      const canvasScroll = canvas.scrollLeft;
+      const listScroll = new Map([...canvas.querySelectorAll(".cards-container")].map((element) => [element.dataset.listId, element.scrollTop]));
       canvas.innerHTML = "";
+      document.body.classList.toggle("read-only", !canEdit(board));
 
       board.lists.forEach((list) => {
         const listEl = document.createElement("div");
@@ -1629,7 +2280,21 @@
       addListBtn.textContent = "+ Add another list";
       addListBtn.onclick = createNewList;
       canvas.appendChild(addListBtn);
-      loadPrivateImages(document.getElementById("board-canvas"));
+      loadPrivateImages(canvas);
+      if (cardDraft) {
+        const button = canvas.querySelector(`.cards-container[data-list-id="${CSS.escape(cardDraft.listId)}"] + .add-card-btn`);
+        if (button && cardDraft.boardId === board.id) showAddCardForm(cardDraft.listId, button);
+        else cardDraft = null;
+      }
+      canvas.querySelectorAll(".cards-container").forEach((element) => { element.scrollTop = listScroll.get(element.dataset.listId) || 0; });
+      canvas.scrollLeft = canvasScroll;
+      if (activeCardRef) {
+        if (findActiveCard()) fillCardModal();
+        else {
+          closeModal();
+          showToast("This card was deleted on another device.");
+        }
+      }
     }
 
     async function handleDropOnListColumn(event, targetListId) {
@@ -1745,42 +2410,58 @@
       const recurToggle = form.querySelector(".recur-toggle");
       const pastePreview = form.querySelector(".paste-preview");
       const submitBtn = form.querySelector(".submit-btn");
-      let recurring = false;
-      let pastedImage = null;
       let submitting = false;
-      textarea.focus();
+      // The draft outlives re-renders, so an update from another device never eats typing.
+      if (cardDraft?.listId !== listId) cardDraft = { boardId: getActiveBoard().id, listId, text: "", recurring: false, image: null, start: 0, end: 0 };
+      const draft = cardDraft;
+      textarea.value = draft.text;
+      const rememberCursor = () => { draft.start = textarea.selectionStart; draft.end = textarea.selectionEnd; };
+      textarea.addEventListener("input", () => { draft.text = textarea.value; rememberCursor(); });
+      textarea.addEventListener("keyup", rememberCursor);
+      textarea.addEventListener("click", rememberCursor);
+      recurToggle.classList.toggle("active", draft.recurring);
+      recurToggle.setAttribute("aria-pressed", String(draft.recurring));
+      const showPreview = () => {
+        const previewUrl = URL.createObjectURL(draft.image);
+        pastePreview.onload = () => URL.revokeObjectURL(previewUrl);
+        pastePreview.src = previewUrl;
+        pastePreview.hidden = false;
+      };
+      if (draft.image) showPreview();
+      if (!activeCardRef) {
+        textarea.focus({ preventScroll: true });
+        textarea.setSelectionRange(draft.start, draft.end);
+      }
+      const close = () => { cardDraft = null; renderBoard(); };
 
       textarea.addEventListener("paste", (event) => {
         const image = getPastedImage(event.clipboardData);
         if (!image) return;
         event.preventDefault();
-        pastedImage = image;
-        const previewUrl = URL.createObjectURL(image);
-        pastePreview.onload = () => URL.revokeObjectURL(previewUrl);
-        pastePreview.src = previewUrl;
-        pastePreview.hidden = false;
+        draft.image = image;
+        showPreview();
       });
 
       recurToggle.addEventListener("click", () => {
-        recurring = !recurring;
-        recurToggle.classList.toggle("active", recurring);
-        recurToggle.setAttribute("aria-pressed", String(recurring));
+        draft.recurring = !draft.recurring;
+        recurToggle.classList.toggle("active", draft.recurring);
+        recurToggle.setAttribute("aria-pressed", String(draft.recurring));
         textarea.focus();
       });
 
       const submit = async () => {
         if (submitting) return;
         const raw = textarea.value.trim();
-        if (!raw && !pastedImage) return renderBoard();
+        if (!raw && !draft.image) return close();
 
         const boardId = getActiveBoard().id;
         let imageFields = {};
-        if (pastedImage) {
+        if (draft.image) {
           submitting = true;
           submitBtn.disabled = true;
           submitBtn.textContent = "Uploading…";
           try {
-            imageFields = await uploadCardImage(pastedImage, boardId);
+            imageFields = await uploadCardImage(draft.image, boardId);
           } catch (error) {
             alert(`Image upload failed: ${error.message}`);
             return;
@@ -1802,7 +2483,7 @@
 
         let dueISO = parsedDue;
         let recurrence = null;
-        if (recurring) {
+        if (draft.recurring) {
           // Repeat on the day/time typed in the title, else from now at the next full hour.
           if (!dueISO) {
             const nextHour = new Date(Date.now() + 3600000);
@@ -1813,7 +2494,7 @@
         }
 
         const newCard = {
-          id: "card-" + Date.now() + Math.random().toString(36).slice(2, 6),
+          id: newId("card"),
           title: cleanTitle,
           description: "",
           due: dueISO,
@@ -1832,6 +2513,7 @@
           sortListByDueAscending(list);
         }
 
+        cardDraft = null;
         await saveState();
         renderBoard();
         runDueMomentAutomations();
@@ -1840,13 +2522,13 @@
       };
 
       form.querySelector(".submit-btn").onclick = submit;
-      form.querySelector(".cancel-btn").onclick = renderBoard;
+      form.querySelector(".cancel-btn").onclick = close;
       textarea.addEventListener("keydown", (e) => {
         if (e.key === "Enter" && !e.shiftKey) {
           e.preventDefault();
           submit();
         } else if (e.key === "Escape") {
-          renderBoard();
+          close();
         }
       });
     }
@@ -1909,33 +2591,42 @@
     function findActiveCard() {
       if (!activeCardRef) return null;
       const board = getActiveBoard();
-      const list = board.lists.find((l) => l.id === activeCardRef.listId);
+      // Look in every list: an automation or another device may have moved the card.
+      const list = board?.lists.find((l) => l.cards.some((c) => c.id === activeCardRef.cardId));
       if (!list) return null;
-      const card = list.cards.find((c) => c.id === activeCardRef.cardId);
-      return { board, list, card };
+      activeCardRef.listId = list.id;
+      return { board, list, card: list.cards.find((c) => c.id === activeCardRef.cardId) };
     }
 
     function openCardModal(listId, cardId) {
       activeCardRef = { listId, cardId };
-      const ctx = findActiveCard();
-      if (!ctx || !ctx.card) return;
-      const { card } = ctx;
+      if (!findActiveCard()) return;
+      fillCardModal();
+      document.getElementById("card-modal").classList.add("open");
+    }
 
-      document.getElementById("modal-title").value = card.title;
-      document.getElementById("modal-due").value = card.due || "";
-      document.getElementById("modal-desc").value = card.description || "";
+    function fillCardModal() {
+      const { card } = findActiveCard();
+      const setValue = (id, value) => {
+        const input = document.getElementById(id);
+        if (input !== document.activeElement && input.value !== value) input.value = value;
+      };
+      setValue("modal-title", card.title);
+      setValue("modal-due", card.due || "");
+      setValue("modal-desc", card.description || "");
       const imageUrl = card.hasPastedImage ? safeExternalUrl(card.coverImage) : "";
       const modalImage = document.getElementById("modal-image");
       modalImage.hidden = !imageUrl && !card.imagePath;
-      modalImage.innerHTML = card.imagePath
+      const shownImage = card.imagePath || imageUrl;
+      if (modalImage.dataset.shown !== shownImage) modalImage.innerHTML = card.imagePath
         ? `<a target="_blank" rel="noopener noreferrer"><img data-image-path="${escapeHtml(card.imagePath)}" alt="Pasted image" hidden></a>`
         : imageUrl
         ? `<a href="${escapeHtml(imageUrl)}" target="_blank" rel="noopener noreferrer"><img src="${escapeHtml(imageUrl)}" alt="Pasted image"></a>`
         : "";
+      modalImage.dataset.shown = shownImage;
       loadPrivateImages(modalImage);
       renderModalRecurrence();
       renderModalLinksAndChecklist();
-      document.getElementById("card-modal").classList.add("open");
     }
 
     function renderModalLinksAndChecklist() {
@@ -2112,7 +2803,7 @@
       const text = input.value.trim();
       if (!text) return;
       ctx.card.checklist = ctx.card.checklist || [];
-      ctx.card.checklist.push({ text, done: false });
+      ctx.card.checklist.push({ id: newId("item"), text, done: false });
       input.value = "";
       await saveState();
       renderModalLinksAndChecklist();
@@ -2157,7 +2848,7 @@
       if (!name || !name.trim()) return;
       const board = getActiveBoard();
       board.lists.push({
-        id: "list-" + Date.now(),
+        id: newId("list"),
         name: name.trim(),
         cards: []
       });
@@ -2188,34 +2879,14 @@
     async function createNewBoard() {
       const name = prompt("New board name:");
       if (!name || !name.trim()) return;
-      const lists = [
-        { id: "list-1-" + Date.now(), name: "DUE TODAY", cards: [] },
-        { id: "list-2-" + Date.now(), name: "To Do", cards: [] },
-        { id: "list-3-" + Date.now(), name: "Done", cards: [] }
-      ];
-      if (supabaseClient && authUser) {
-        const { data, error } = await supabaseClient.rpc("create_board", {
-          board_name: name.trim(), board_background: "", board_data: { lists }
-        });
-        if (error) return alert(error.message);
-        boardMemberships[data.id] = { role: "owner" };
-        state.boards.push({ id: data.id, name: data.name, background: "", lists });
-        state.activeBoardId = data.id;
-        rememberActiveBoard(data.id);
+      try {
+        const board = adoptBoard(await store.create({ name: name.trim(), background: "", lists: starterLists() }));
+        state.activeBoardId = board.id;
+        rememberActiveBoard(board.id);
         renderBoard();
-        return;
+      } catch (error) {
+        alert(`Could not create the board: ${error.message}`);
       }
-      const newBoard = {
-        id: "board-" + Date.now(),
-        name: name.trim(),
-        background: "",
-        lists
-      };
-      state.boards.push(newBoard);
-      state.activeBoardId = newBoard.id;
-      rememberActiveBoard(newBoard.id);
-      await saveState();
-      renderBoard();
     }
 
     function boardToText(board) {
@@ -2288,19 +2959,26 @@
         alert("You must keep at least one board.");
         return;
       }
-      if (!confirm("Delete current board?")) return;
-      if (supabaseClient && authUser) {
-        const role = boardMemberships[state.activeBoardId]?.role;
-        if (role !== "owner") return alert("Only the board owner can delete this board.");
-        const { error } = await supabaseClient.from("boards").delete().eq("id", state.activeBoardId);
-        if (error) return alert(error.message);
-        delete boardMemberships[state.activeBoardId];
+      const board = getActiveBoard();
+      if (boardMemberships[board.id]?.role !== "owner") return alert("Only the board owner can delete this board.");
+      if (!confirm(`Delete "${board.name}" and all its cards? This cannot be undone.`)) return;
+      try {
+        await store.remove(board.id);
+      } catch (error) {
+        return alert(`Could not delete the board: ${error.message}`);
       }
-      state.boards = state.boards.filter((b) => b.id !== state.activeBoardId);
+      const entry = sync.get(board.id);
+      if (entry) {
+        clearTimeout(entry.timer);
+        forgetUnsaved(entry);
+      }
+      sync.delete(board.id);
+      delete boardMemberships[board.id];
+      state.boards = state.boards.filter((item) => item.id !== board.id);
       state.activeBoardId = state.boards[0].id;
       rememberActiveBoard(state.activeBoardId);
-      await saveState();
       renderBoard();
+      updateSaveStatus();
     }
 
     async function uploadBackground(input) {
@@ -2322,7 +3000,7 @@
         }
         const publicUrl = supabaseClient.storage.from("board-backgrounds").getPublicUrl(path).data.publicUrl;
         board.background = publicUrl;
-        await saveState();
+        saveBoard(board);
         input.value = "";
         renderBoard();
         return;
@@ -2337,7 +3015,7 @@
         const data = await res.json();
         if (data.url) {
           board.background = data.url;
-          await saveState();
+          saveBoard(board);
           renderBoard();
         }
       };
