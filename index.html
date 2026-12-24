@@ -440,7 +440,9 @@
 
     .paste-preview[hidden] { display: none; }
 
-    #modal-image img {
+    #modal-image img[hidden] { display: none; }
+
+    #modal-image img:not([hidden]) {
       display: block;
       max-width: 100%;
       max-height: 50vh;
@@ -1184,6 +1186,7 @@
             links: [...(card.links || [])],
             coverImage: card.coverImage || null,
             ...(card.hasPastedImage ? { hasPastedImage: true } : {}),
+            ...(card.imagePath ? { imagePath: card.imagePath } : {}),
             recurrence: { ...rec, listId: homeList.id, spawned: false }
           };
           homeList.cards.push(nextCard);
@@ -1246,7 +1249,7 @@
       if (urls.length === 0) return;
 
       for (const u of urls) {
-        if (card.coverImage) break;
+        if (card.coverImage || card.imagePath) break;
         try {
           const res = await fetch(`/api/preview?url=${encodeURIComponent(u)}`);
           const data = await res.json();
@@ -1592,7 +1595,7 @@
           const linksCount = (card.links || []).length;
 
           cardEl.innerHTML = `
-            ${card.coverImage && safeExternalUrl(card.coverImage) ? `<img class="card-cover" src="${escapeHtml(safeExternalUrl(card.coverImage))}" alt="Link preview" onerror="this.style.display='none'">` : ""}
+            ${card.imagePath ? `<img class="card-cover" data-image-path="${escapeHtml(card.imagePath)}" alt="Pasted image" hidden>` : card.coverImage && safeExternalUrl(card.coverImage) ? `<img class="card-cover" src="${escapeHtml(safeExternalUrl(card.coverImage))}" alt="Link preview" onerror="this.style.display='none'">` : ""}
             <div class="card-header-row">
               <div class="complete-toggle ${card.completed ? "completed" : ""}">
                 ${card.completed ? "✓" : ""}
@@ -1626,6 +1629,7 @@
       addListBtn.textContent = "+ Add another list";
       addListBtn.onclick = createNewList;
       canvas.appendChild(addListBtn);
+      loadPrivateImages(document.getElementById("board-canvas"));
     }
 
     async function handleDropOnListColumn(event, targetListId) {
@@ -1663,16 +1667,16 @@
       return [...clipboardData.files].find((file) => types.includes(file.type)) || null;
     }
 
+    // Returns the card fields that point at the uploaded image.
     async function uploadCardImage(file, boardId) {
       const extension = file.type.split("/")[1];
       const name = `card-${Date.now()}-${Math.random().toString(36).slice(2, 10)}.${extension}`;
       if (supabaseClient && authUser) {
-        // Shares the backgrounds bucket: its policy allows uploads under the user's own folder.
-        const storage = supabaseClient.storage.from("board-backgrounds");
-        const path = `${authUser.id}/${boardId}-${name}`;
-        const { error } = await storage.upload(path, file, { contentType: file.type });
+        // Private bucket: only members of the board can read files in its folder.
+        const imagePath = `${boardId}/${name}`;
+        const { error } = await supabaseClient.storage.from("card-images").upload(imagePath, file, { contentType: file.type });
         if (error) throw error;
-        return storage.getPublicUrl(path).data.publicUrl;
+        return { imagePath };
       }
       const data = await new Promise((resolve, reject) => {
         const reader = new FileReader();
@@ -1688,7 +1692,36 @@
       if (!res.ok || !res.headers.get("Content-Type")?.includes("application/json")) {
         throw new Error("sign in to add images");
       }
-      return new URL((await res.json()).url, window.location.origin).href;
+      return { coverImage: new URL((await res.json()).url, window.location.origin).href, hasPastedImage: true };
+    }
+
+    const SIGNED_URL_SECONDS = 3600;
+    const signedImageUrls = new Map(); // imagePath -> { url, refreshAt }
+
+    // Private images are rendered without a src; fill it in with short-lived signed URLs.
+    async function loadPrivateImages(root) {
+      const images = [...root.querySelectorAll("img[data-image-path]")];
+      const show = (img) => {
+        const url = signedImageUrls.get(img.dataset.imagePath)?.url;
+        if (!url) return;
+        img.src = url;
+        img.hidden = false;
+        const link = img.closest("a");
+        if (link) link.href = url;
+      };
+      const isFresh = (path) => signedImageUrls.get(path)?.refreshAt > Date.now();
+      images.filter((img) => isFresh(img.dataset.imagePath)).forEach(show);
+
+      const pending = images.filter((img) => !isFresh(img.dataset.imagePath));
+      if (!pending.length || !supabaseClient || !authUser) return;
+      const paths = [...new Set(pending.map((img) => img.dataset.imagePath))];
+      const { data, error } = await supabaseClient.storage.from("card-images").createSignedUrls(paths, SIGNED_URL_SECONDS);
+      if (error) return console.warn("Could not load card images.", error);
+      for (const item of data) {
+        // Refresh well before expiry so a rendered link stays usable for a while.
+        if (item.signedUrl) signedImageUrls.set(item.path, { url: item.signedUrl, refreshAt: Date.now() + SIGNED_URL_SECONDS * 500 });
+      }
+      pending.forEach(show);
     }
 
     function showAddCardForm(listId, btnEl) {
@@ -1741,13 +1774,13 @@
         if (!raw && !pastedImage) return renderBoard();
 
         const boardId = getActiveBoard().id;
-        let imageUrl = null;
+        let imageFields = {};
         if (pastedImage) {
           submitting = true;
           submitBtn.disabled = true;
           submitBtn.textContent = "Uploading…";
           try {
-            imageUrl = await uploadCardImage(pastedImage, boardId);
+            imageFields = await uploadCardImage(pastedImage, boardId);
           } catch (error) {
             alert(`Image upload failed: ${error.message}`);
             return;
@@ -1787,8 +1820,8 @@
           completed: false,
           checklist: [],
           links: detectedUrls,
-          coverImage: imageUrl,
-          ...(imageUrl ? { hasPastedImage: true } : {}),
+          coverImage: null,
+          ...imageFields,
           ...(recurrence ? { recurrence } : {})
         };
 
@@ -1893,10 +1926,13 @@
       document.getElementById("modal-desc").value = card.description || "";
       const imageUrl = card.hasPastedImage ? safeExternalUrl(card.coverImage) : "";
       const modalImage = document.getElementById("modal-image");
-      modalImage.hidden = !imageUrl;
-      modalImage.innerHTML = imageUrl
+      modalImage.hidden = !imageUrl && !card.imagePath;
+      modalImage.innerHTML = card.imagePath
+        ? `<a target="_blank" rel="noopener noreferrer"><img data-image-path="${escapeHtml(card.imagePath)}" alt="Pasted image" hidden></a>`
+        : imageUrl
         ? `<a href="${escapeHtml(imageUrl)}" target="_blank" rel="noopener noreferrer"><img src="${escapeHtml(imageUrl)}" alt="Pasted image"></a>`
         : "";
+      loadPrivateImages(modalImage);
       renderModalRecurrence();
       renderModalLinksAndChecklist();
       document.getElementById("card-modal").classList.add("open");
@@ -2202,6 +2238,7 @@
           if (desc) desc.split("\n").forEach((line) => lines.push(`    ${line}`));
           (card.checklist || []).forEach((item) => lines.push(`    - [${item.done ? "x" : " "}] ${item.text}`));
           (card.links || []).forEach((link) => lines.push(`    ${link}`));
+          if (card.imagePath) lines.push("    (private image, open in Trellis)");
           if (card.hasPastedImage) lines.push(`    ${card.coverImage}`);
         }
       }
