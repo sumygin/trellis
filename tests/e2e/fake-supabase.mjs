@@ -46,15 +46,18 @@ export async function startServer({ migrationsUpTo = Infinity, supabase = true }
   }
   for (const user of Object.values(users)) await db.query("insert into auth.users values ($1, $2)", [user.id, user.email]);
 
-  const server = { db, down: false, expireTokens: false, tokenSeconds: 3600, requests: [], files: new Map() };
-  const session = (user) => {
+  const server = { db, down: false, expireTokens: false, tokenSeconds: 3600, requests: [], files: new Map(), authorizations: new Map(), grants: [] };
+  const session = (user, extra = {}) => {
     const now = Math.floor(Date.now() / 1000);
-    const claims = { sub: user.id, email: user.email, role: "authenticated", exp: now + server.tokenSeconds, iat: now };
+    const claims = { sub: user.id, email: user.email, role: "authenticated", exp: now + server.tokenSeconds, iat: now, ...extra };
     return {
       access_token: `${b64({ alg: "HS256", typ: "JWT" })}.${b64(claims)}.sig`, token_type: "bearer", expires_in: server.tokenSeconds, expires_at: claims.exp,
       refresh_token: `refresh-${user.email}`, user: { id: user.id, email: user.email, aud: "authenticated", app_metadata: {}, user_metadata: {}, created_at: "2026-01-01T00:00:00Z" }
     };
   };
+
+  // The token an app gets after the person approves it.
+  server.appToken = (user) => session(user, { client_id: "claude-client" }).access_token;
 
   let queue = Promise.resolve();
   const asUser = (claims, task) => {
@@ -148,6 +151,19 @@ export async function startServer({ migrationsUpTo = Infinity, supabase = true }
         return send(200, { id: claims.sub, email: claims.email });
       } catch { return send(401, { msg: "invalid" }); }
     }
+    if (url.pathname.startsWith("/auth/v1/oauth/authorizations/")) {
+      const [id, consent] = url.pathname.split("/").slice(5);
+      const request = server.authorizations.get(id);
+      if (!request) return send(404, { error_code: "oauth_authorization_not_found", msg: "authorization not found" });
+      if (!consent) return send(200, { authorization_id: id, redirect_uri: request.redirect_uri, client: { id: "claude-client", name: request.name }, scope: "email" });
+      request.decision = json().action;
+      return send(200, { redirect_url: `${request.redirect_uri}?${request.decision === "approve" ? "code=abc" : "error=access_denied"}` });
+    }
+    if (url.pathname === "/auth/v1/user/oauth/grants") {
+      if (req.method === "GET") return send(200, server.grants);
+      server.grants = server.grants.filter((grant) => grant.client.id !== url.searchParams.get("client_id"));
+      return send(204, null);
+    }
     if (url.pathname === "/auth/v1/logout") return send(204, null);
     if (url.pathname.startsWith("/storage/v1/object/")) {
       const claims = (() => { try { return JSON.parse(Buffer.from(req.headers.authorization.split(" ")[1].split(".")[1], "base64url")); } catch { return null; } })();
@@ -164,6 +180,7 @@ export async function startServer({ migrationsUpTo = Infinity, supabase = true }
     }
     if (url.pathname.startsWith("/storage/v1/signed/") || url.pathname === "/favicon.png") return send(200, readFileSync(new URL("favicon.png", root)), "image/png");
     if (url.pathname === "/manifest.json") return send(200, read("manifest.json"));
+    if (url.pathname === "/connect") return send(200, read("connect.html"), "text/html; charset=utf-8");
     // Like Vercel, everything else is the page, including /api/data and /api/preview.
     send(200, read("index.html"), "text/html; charset=utf-8");
   });

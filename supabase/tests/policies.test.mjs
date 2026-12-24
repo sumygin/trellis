@@ -62,7 +62,9 @@ async function createDatabase(kind) {
 
 // Runs one statement as a signed-in user, the way the Supabase API does.
 async function as(db, name, sql, params = []) {
-  const claims = name === "anon" ? {} : { sub: users[name].id, email: users[name].email };
+  // "owner via app" is the owner's access used by a connected app such as Claude.
+  const [who, app] = name.split(" via ");
+  const claims = who === "anon" ? {} : { sub: users[who].id, email: users[who].email, ...(app ? { client_id: app } : {}) };
   await db.query("select set_config('request.jwt.claims', $1, false)", [JSON.stringify(claims)]);
   await db.exec(`set role ${name === "anon" ? "anon" : "authenticated"}`);
   await db.exec("savepoint statement");
@@ -221,6 +223,23 @@ for (const kind of ["schema.sql", "migrated"]) {
       for (const name of ["editor", "viewer", "invited", "outsider", "anon"]) assert.equal(await cancel(name), 0, name);
       assert.equal(await cancel("owner"), 1);
       await assert.rejects(as(db, "invited", "select public.accept_board_invitation($1)", [INVITE]), /Invitation not found/);
+    });
+
+    test("connected apps edit boards but cannot create or delete them or change access", async () => {
+      const app = "owner via claude";
+      assert.equal(await readBoard(db, app), 1);
+      assert.equal(await rename(db, app), 1);
+      const refused = /Connected apps cannot do this/;
+      await assert.rejects(as(db, app, "delete from public.boards where id = $1", [BOARD]), refused);
+      await assert.rejects(as(db, app, "select public.create_board('x')"), refused);
+      await assert.rejects(invite(db, "owner via claude", BOARD, "x@example.test", users.owner.id), refused);
+      await assert.rejects(as(db, app, "delete from public.board_invitations where id = $1", [INVITE]), refused);
+      await assert.rejects(as(db, app, "delete from public.board_members where board_id = $1 and user_id = $2", [BOARD, users.editor.id]), refused);
+      await assert.rejects(as(db, app, "update public.board_members set role = 'viewer' where board_id = $1", [BOARD]), refused);
+      await assert.rejects(as(db, "invited via claude", "select public.accept_board_invitation($1)", [INVITE]), refused);
+      assert.equal(await rename(db, "viewer via claude"), 0);
+      assert.equal(await readBoard(db, "outsider via claude"), 0);
+      assert.equal((await as(db, "owner", "delete from public.boards where id = $1", [BOARD])).count, 1, "the owner still can");
     });
 
     test("an owner cannot remove themselves", async () => {

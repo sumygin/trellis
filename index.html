@@ -944,6 +944,7 @@
       <span class="status-text" id="auth-status">Use an account to sync boards across devices.</span>
       <div class="status-text"><a href="/privacy" target="_blank" rel="noopener noreferrer">Privacy Policy</a> · <a href="/terms" target="_blank" rel="noopener noreferrer">Terms of Service</a></div>
       <div id="account-invites"></div>
+      <div id="connected-apps"></div>
       <button id="copy-device-button" onclick="closeAuthModal(); offerDeviceCopy({ asked: true })" style="display:none">Copy boards from this device</button>
       <button id="sign-out-button" class="danger-btn" onclick="signOut()" style="display:none">Sign out</button>
     </div>
@@ -2054,6 +2055,38 @@
       modal.classList.add("open");
     }
 
+    // --- Connected apps (the approval page is connect.html) ---
+    // Goes back to an approval that was waiting for this person to sign in.
+    function resumeConnection() {
+      try {
+        const { id, at } = JSON.parse(sessionStorage.getItem("trellis-connect")) || {};
+        if (!id || Date.now() - at > 10 * 60 * 1000) return false;
+        if (authUser) location.replace(`/connect?authorization_id=${encodeURIComponent(id)}`);
+        else openAuthModal();
+        return true;
+      } catch {
+        return false;
+      }
+    }
+
+    async function loadConnectedApps() {
+      const target = document.getElementById("connected-apps");
+      target.innerHTML = "";
+      const { data, error } = await supabaseClient.auth.oauth.listGrants();
+      if (error || !data?.length) return; // Also when connecting apps is switched off in Supabase
+      // The library and Supabase's documentation describe two shapes, so accept both.
+      const apps = data.map((grant) => ({ id: grant.client?.id || grant.client_id, name: grant.client?.name || grant.client_name || "App" }));
+      target.innerHTML = '<label class="status-text">Connected apps</label>' + apps
+        .map((app) => `<div class="invite-row"><span>${escapeHtml(app.name)}</span><button>Disconnect</button></div>`).join("");
+      target.querySelectorAll("button").forEach((button, index) => button.addEventListener("click", async () => {
+        const app = apps[index];
+        if (!confirm(`Disconnect ${app.name} from Trellis?`)) return;
+        const result = await supabaseClient.auth.oauth.revokeGrant({ clientId: app.id });
+        document.getElementById("auth-status").textContent = result.error ? result.error.message : "Disconnected. Access that was already granted can last until its current token expires, normally within an hour.";
+        loadConnectedApps();
+      }));
+    }
+
     function subscribeToBoards() {
       if (realtimeChannel) supabaseClient.removeChannel(realtimeChannel);
       realtimeChannel = supabaseClient.channel("trellis-boards")
@@ -2093,6 +2126,7 @@
       } else if (authUser) {
         accountId = authUser.id;
         sessionLost = false;
+        if (resumeConnection()) return;
         await openStore(createAccountStore());
       } else if (accountId && !signingOut) {
         sessionLost = true; // Keep the boards on screen and keep edits on this device.
@@ -2126,9 +2160,11 @@
           sendSyntgridSession(session);
           authUser = session.user;
           accountId = authUser.id;
+          if (resumeConnection()) return;
           await openStore(createAccountStore());
         } else {
           await openSignedOutStore();
+          resumeConnection();
         }
       } catch (error) {
         console.error(error);
@@ -2173,7 +2209,8 @@
       updateAccountUi();
       document.getElementById("auth-modal").classList.add("open");
       document.getElementById("sign-out-button").style.display = authUser ? "block" : "none";
-      if (authUser) loadAccountInvites();
+      if (authUser) { loadAccountInvites(); loadConnectedApps(); }
+      else document.getElementById("connected-apps").innerHTML = "";
       document.getElementById("copy-device-button").style.display = store?.kind === "account" && authUser && deviceBoardsToCopy().length ? "block" : "none";
     }
     function closeAuthModal() { document.getElementById("auth-modal").classList.remove("open"); }

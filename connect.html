@@ -1,0 +1,127 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="robots" content="noindex">
+  <meta name="referrer" content="no-referrer">
+  <title>Connect to Trellis</title>
+  <link rel="icon" href="/favicon.png">
+  <style>
+    * { box-sizing: border-box; }
+    body { margin: 0; min-height: 100vh; display: grid; place-items: center; padding: 20px; background: #0d0f10; color: #e8eaed; font: 15px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
+    main { width: 100%; max-width: 420px; padding: 24px; border-radius: 16px; background: #1a1d20; border: 1px solid rgba(255, 255, 255, 0.06); }
+    img { width: 40px; height: 40px; }
+    h1 { margin: 12px 0 8px; font-size: 20px; overflow-wrap: anywhere; }
+    ul { margin: 12px 0; padding-left: 20px; }
+    p { margin: 8px 0; overflow-wrap: anywhere; }
+    .muted { color: #9fadbc; font-size: 13px; }
+    .warning { padding: 10px 12px; border-radius: 10px; background: rgba(245, 205, 71, 0.12); color: #f5cd47; font-size: 13px; }
+    .row { display: flex; gap: 10px; margin-top: 18px; }
+    button { flex: 1; min-height: 44px; border: 1px solid rgba(255, 255, 255, 0.12); border-radius: 10px; background: transparent; color: inherit; font: inherit; font-weight: 600; cursor: pointer; }
+    button.primary { background: #579dff; border-color: #579dff; color: #0d0f10; }
+    button:disabled { opacity: 0.5; cursor: default; }
+    a { color: #85b8ff; }
+    [hidden] { display: none !important; }
+  </style>
+</head>
+<body>
+  <main>
+    <img src="/favicon.png" alt="">
+    <h1 id="title">Connect to Trellis</h1>
+    <p id="message" role="status">Loading</p>
+    <div id="details" hidden>
+      <p class="muted">Signed in as <span id="account"></span></p>
+      <p>It will be able to, on every board you can open:</p>
+      <ul>
+        <li>read lists and cards, including shared boards</li>
+        <li>add, edit, move and complete cards where you can edit</li>
+      </ul>
+      <p class="muted">You will be sent to <strong id="host"></strong>. Only continue if you started this yourself. You can disconnect it later under Account.</p>
+      <p class="warning" id="local-warning" hidden>This app runs on your own computer, so Trellis cannot check which app it is.</p>
+    </div>
+    <div class="row" id="actions" hidden></div>
+  </main>
+
+  <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+  <script>
+    const PENDING = "trellis-connect";
+    const byId = (id) => document.getElementById(id);
+
+    function show(message, buttons = []) {
+      byId("message").textContent = message;
+      byId("message").hidden = !message;
+      byId("details").hidden = true;
+      setButtons(buttons);
+    }
+
+    function setButtons(buttons) {
+      const actions = byId("actions");
+      actions.hidden = !buttons.length;
+      actions.replaceChildren(...buttons.map(([label, onClick, primary]) => {
+        const button = document.createElement("button");
+        button.textContent = label;
+        button.className = primary ? "primary" : "";
+        button.addEventListener("click", onClick);
+        return button;
+      }));
+    }
+
+    // Any app may register itself, so only send approvals to Claude or to this computer.
+    function trustedTarget(value) {
+      try {
+        const url = new URL(value);
+        const local = url.protocol === "http:" && ["localhost", "127.0.0.1"].includes(url.hostname);
+        const claude = url.protocol === "https:" && ["claude.ai", "claude.com"].includes(url.hostname);
+        return local || claude ? { host: url.host, local } : null;
+      } catch {
+        return null;
+      }
+    }
+
+    function leaveTo(url) {
+      if (!trustedTarget(url)) return show("Trellis stopped this connection, because it leads to an unknown site.");
+      location.replace(url);
+    }
+
+    const openBoards = () => location.assign("/");
+
+    async function start() {
+      const id = new URLSearchParams(location.search).get("authorization_id");
+      sessionStorage.removeItem(PENDING);
+      if (!id) return show("Start from Claude: add Trellis as a connector there.", [["Open Trellis", openBoards]]);
+      const config = await (await fetch("/api/config")).json();
+      const client = window.supabase.createClient(config.supabaseUrl, config.supabaseAnonKey);
+      const { data: { user } } = await client.auth.getUser();
+      if (!user) {
+        return show("Sign in to Trellis first. You will come back here afterwards.", [["Sign in", () => {
+          sessionStorage.setItem(PENDING, JSON.stringify({ id, at: Date.now() }));
+          openBoards();
+        }, true]]);
+      }
+
+      const { data, error } = await client.auth.oauth.getAuthorizationDetails(id);
+      if (error) return show(`This request is not valid any more. Start again from Claude. (${error.message})`);
+      if (!data.authorization_id) return leaveTo(data.redirect_url); // Approved earlier
+      const target = trustedTarget(data.redirect_uri);
+      if (!target) return show("Trellis stopped this connection, because it leads to an unknown site.");
+
+      byId("title").textContent = `Connect ${data.client?.name || "this app"} to Trellis?`;
+      byId("account").textContent = user.email;
+      byId("host").textContent = target.host;
+      byId("local-warning").hidden = !target.local;
+      byId("message").hidden = true;
+      byId("details").hidden = false;
+      const decide = (method) => async () => {
+        byId("actions").querySelectorAll("button").forEach((button) => { button.disabled = true; });
+        const result = await client.auth.oauth[method](id, { skipBrowserRedirect: true });
+        if (result.error) return show(`That did not work. Start again from Claude. (${result.error.message})`);
+        leaveTo(result.data.redirect_url);
+      };
+      setButtons([["Cancel", decide("denyAuthorization")], ["Connect", decide("approveAuthorization"), true]]);
+    }
+
+    start().catch(() => show("Could not load this page. Check your connection and reload."));
+  </script>
+</body>
+</html>

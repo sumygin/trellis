@@ -9,7 +9,9 @@
     { "src": "api/config.py", "use": "@vercel/python" },
     { "src": "api/board.py", "use": "@vercel/python" },
     { "src": "api/boards.py", "use": "@vercel/python" }
-    ,{ "src": "api/session.py", "use": "@vercel/python" }
+    ,{ "src": "api/session.py", "use": "@vercel/python" },
+    { "src": "api/mcp.py", "use": "@vercel/python" },
+    { "src": "connect.html", "use": "@vercel/static" }
   ],
   "routes": [
     {
@@ -26,6 +28,9 @@
     { "src": "/api/board", "dest": "/api/board.py" },
     { "src": "/api/boards", "dest": "/api/boards.py" },
     { "src": "/api/session", "dest": "/api/session.py" },
+    { "src": "/api/mcp", "dest": "/api/mcp.py" },
+    { "src": "/.well-known/oauth-protected-resource(?:/api/mcp)?", "dest": "/api/mcp.py?resource_metadata=1" },
+    { "src": "/connect/?", "dest": "/connect.html" },
     { "src": "/privacy/?", "dest": "/privacy.html" },
     { "src": "/terms/?", "dest": "/terms.html" },
     { "src": "/favicon.png", "dest": "/favicon.png" },

@@ -28,6 +28,20 @@ I couldn't find a decent todo list app that provided the features I needed for f
 - **App tests:** `cd tests && npm install && npm test`. The browser tests need Google Chrome and use a local stand-in for Supabase.
 - **Database tests:** `cd supabase/tests && npm install && npm test`. They use an in-memory Postgres and never connect to Supabase.
 
+## Claude connector
+
+Claude can list boards, read them, and add, edit, move and complete cards. The endpoint is `/api/mcp` ([api/mcp.py](api/mcp.py)). It cannot delete anything.
+
+Set up once in Supabase:
+
+1. Run every file in `supabase/migrations`.
+2. Under **Authentication > URL Configuration**, check that the Site URL is the address of the app.
+3. Under **Authentication > OAuth Server**, enable the server, set the authorization path to `/connect`, and allow dynamic registration.
+
+Then add a custom connector in Claude with the URL `https://trellllis.vercel.app/api/mcp`. People can disconnect it under **Account** in Trellis.
+
+The approval page only returns people to Claude or to an app on their own computer. The database stops connected apps from creating or deleting boards and from changing who has access.
+
 ## `syntgrid` Board API
 
 All endpoints validate the caller's `Authorization` bearer token against Supabase Auth and inherit the user's RLS board membership permissions.

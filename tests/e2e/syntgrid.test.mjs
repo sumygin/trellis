@@ -1,26 +1,11 @@
 // Runs the real Python files from api/ against the local stand-in for Supabase.
 import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { startApi } from "./python-api.mjs";
 import { startServer, users, BOARD } from "./fake-supabase.mjs";
 import { launch } from "./browser.mjs";
 
-const root = new URL("../../", import.meta.url).pathname;
-const RUNNER = `
-import importlib.util, sys, threading
-from http.server import HTTPServer
-ports = []
-for name in ("boards", "board", "session"):
-    spec = importlib.util.spec_from_file_location("api_" + name, sys.argv[1] + "api/" + name + ".py")
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    server = HTTPServer(("127.0.0.1", 0), module.handler)
-    threading.Thread(target=server.serve_forever, daemon=True).start()
-    ports.append(server.server_port)
-print(*ports, flush=True)
-threading.Event().wait()
-`;
-let server, python, urls;
+let server, api, urls;
 
 before(async () => {
   server = await startServer();
@@ -28,16 +13,10 @@ before(async () => {
     { id: "c1", title: "Gym", description: "", due: "2026-12-24T19:00", completed: false, links: [], checklist: [{ id: "k", text: "Shoes", done: true }], coverImage: null, _movedForDue: "2026-12-24T19:00", recurrence: { weekday: 4, time: "19:00", seriesId: "s", listId: "l1", spawned: false } },
     { id: "c2", title: "Milk", description: "Oat", due: null, completed: true, links: ["https://example.com"], checklist: [], coverImage: null }
   ] }]);
-  python = spawn("python3", ["-c", RUNNER, root], { env: { ...process.env, PYTHONDONTWRITEBYTECODE: "1", SUPABASE_URL: server.url, SUPABASE_ANON_KEY: "anon-key", SYNTGRID_ORIGIN: "https://syntgrid.vercel.app" } });
-  let errors = "";
-  python.stderr.on("data", (chunk) => { errors += chunk; });
-  const ports = await new Promise((resolve, reject) => {
-    python.stdout.once("data", (chunk) => resolve(String(chunk).trim().split(" ")));
-    python.once("exit", () => reject(new Error(errors)));
-  });
-  urls = Object.fromEntries(["boards", "board", "session"].map((name, i) => [name, `http://127.0.0.1:${ports[i]}/api/${name}`]));
+  api = await startApi(server, ["boards", "board", "session"]);
+  urls = api.urls;
 });
-after(async () => { python?.kill(); await server.close(); });
+after(async () => { api?.stop(); await server.close(); });
 
 const call = async (url, { token, ...options } = {}) => {
   const res = await fetch(url, { ...options, headers: { Origin: "https://syntgrid.vercel.app", ...(token ? { Authorization: `Bearer ${token}` } : {}) } });
