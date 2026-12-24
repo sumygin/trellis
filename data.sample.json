@@ -1,0 +1,30 @@
+{
+  "activeBoardId": "board-1",
+  "boards": [
+    {
+      "id": "board-1",
+      "name": "Sample Board",
+      "background": "",
+      "lists": [
+        { "id": "list-due-today", "name": "DUE TODAY", "cards": [] },
+        {
+          "id": "list-to-do",
+          "name": "To Do",
+          "cards": [
+            {
+              "id": "card-sample-1",
+              "title": "Try adding a card",
+              "description": "",
+              "due": null,
+              "completed": false,
+              "checklist": [{ "text": "Tick this item", "done": false }],
+              "links": [],
+              "coverImage": null
+            }
+          ]
+        },
+        { "id": "list-done", "name": "Done", "cards": [] }
+      ]
+    }
+  ]
+}

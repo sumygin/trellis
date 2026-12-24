@@ -1,0 +1,6 @@
+# Personal boards saved by python3 app.py. See data.sample.json for the format.
+data.json
+# Images pasted into cards in local mode
+uploads/card-*
+node_modules/
+package-lock.json

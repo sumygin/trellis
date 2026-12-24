@@ -20,6 +20,12 @@ I couldn't find a decent todo list app that provided the features I needed for f
 2. **Cross-Origin Popup Handoff:** When opened from a trusted `syntgrid` origin (`?syntgridOrigin=...`), Trellis validates the active session and dispatches the user's access token to the opener window via a strictly target-scoped `TRELLIS_SUPABASE_SESSION` `postMessage` event.
 3. **Token-Minified Serialization:** To reduce LLM latency and prompt token consumption when scheduling tasks in `syntgrid`, Trellis strips empty optional fields and serialises board hierarchies using single-character keys.
 
+## Development
+
+- **Local data:** `python3 app.py` creates your own `data.json`, which git ignores. To start from the sample instead, copy `data.sample.json` to `data.json`.
+- **Database changes:** run the files in `supabase/migrations` in name order. `supabase/schema.sql` is the full result, for new projects.
+- **Database tests:** `cd supabase/tests && npm install && npm test`. They use an in-memory Postgres and never connect to Supabase.
+
 ## `syntgrid` Board API
 
 All endpoints validate the caller's `Authorization` bearer token against Supabase Auth and inherit the user's RLS board membership permissions.
